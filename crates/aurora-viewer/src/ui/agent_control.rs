@@ -395,7 +395,7 @@ fn draw_agent_chat_section(
         if chat.messages.is_empty() {
             ui.add(egui::Label::new(RichText::new(aurora_i18n::tr!("agent-chat-empty")).size(11.5).color(p.muted)).wrap());
         } else {
-            egui::ScrollArea::vertical()
+            super::scroll_area::ScrollArea::vertical()
                 .id_salt("agent_chat_transcript")
                 .max_height(TRANSCRIPT_MAX_HEIGHT)
                 .auto_shrink([false, true])
@@ -465,7 +465,7 @@ fn draw_agent_chat_section(
         let resp = ui
             .vertical(|ui| {
                 ui.set_width(input_w);
-                egui::ScrollArea::vertical()
+                super::scroll_area::ScrollArea::vertical()
                     .id_salt("agent_chat_input_scroll")
                     .max_height(INPUT_MAX_HEIGHT)
                     .auto_shrink([false, true])
