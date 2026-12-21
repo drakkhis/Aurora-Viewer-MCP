@@ -6,10 +6,13 @@
 //! local-only two-way chat drawer (`Ctrl+Shift+O` / `Cmd+Shift+O`) to ask
 //! questions or give instructions to connected MCP agents.
 //!
-//! When `--mcp` is enabled and no lease/approval is active, a compact subtle
-//! `Agent` pill sits in the top bar (with an unread badge whenever an agent
-//! posts a reply or question). Chat, IMs and everything else keep working
-//! beneath it.
+//! When `--mcp` is enabled and at least one MCP agent is actively interacting
+//! (or there are unread agent replies) while no lease/approval is active, a
+//! compact subtle `Agent` pill sits in the top bar (with an unread badge
+//! whenever an agent posts a reply or question). When no agent is actively
+//! interacting and everything is quiet, the pill stays hidden until an agent
+//! interacts or the user opens the drawer with `Ctrl+Shift+O` / `Cmd+Shift+O`.
+//! Chat, IMs and everything else keep working beneath it.
 
 use super::widgets::{self, ActionKind, CountSize, NoticeKind, UnreadCount, action_button};
 use crate::theme::Palette;
@@ -106,6 +109,7 @@ pub fn show(
     pending_approval: Option<&PendingApprovalView>,
     chat: &HumanChatSnapshot,
     chat_ui: &mut AgentChatUiState,
+    agent_connected: bool,
 ) -> Option<AgentControlAction> {
     if chat.awaiting_reply && !chat_ui.auto_opened_for_await {
         chat_ui.open = true;
@@ -139,7 +143,14 @@ pub fn show(
     let mut out = None;
     let toggle_hint = aurora_i18n::tr!("agent-chat-toggle-hint", shortcut = TOGGLE_SHORTCUT_LABEL);
 
-    // Compact subtle pill when idle and the chat drawer is closed.
+    // Stay completely hidden when idle, closed, no agent is connected, and no
+    // unread replies are waiting for the human operator.
+    if quiet && !chat_ui.open && !agent_connected && chat.unread_for_human == 0 {
+        return None;
+    }
+
+    // Compact subtle pill when an agent is connected (or has unread replies)
+    // and the chat drawer is closed.
     if quiet && !chat_ui.open {
         egui::Area::new(egui::Id::unique("agent_control_bar"))
             .order(egui::Order::Foreground)
@@ -545,6 +556,29 @@ mod tests {
         }
     }
 
+    fn run_frame_with_connected(
+        ctx: &egui::Context,
+        p: &Palette,
+        events: Vec<egui::Event>,
+        view: &ControlView,
+        chat: &HumanChatSnapshot,
+        chat_ui: &mut AgentChatUiState,
+        agent_connected: bool,
+    ) -> (Option<AgentControlAction>, usize) {
+        let mut action = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            action = show(ui.ctx(), p, view, None, chat, chat_ui, agent_connected);
+        });
+        let shape_count = out.shapes.len();
+        out.textures_delta.clear();
+        (action, shape_count)
+    }
+
     fn run_frame(
         ctx: &egui::Context,
         p: &Palette,
@@ -553,17 +587,7 @@ mod tests {
         chat: &HumanChatSnapshot,
         chat_ui: &mut AgentChatUiState,
     ) -> Option<AgentControlAction> {
-        let mut action = None;
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0))),
-            events,
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(input, |ui| {
-            action = show(ui.ctx(), p, view, None, chat, chat_ui);
-        });
-        out.textures_delta.clear();
-        action
+        run_frame_with_connected(ctx, p, events, view, chat, chat_ui, true).0
     }
 
     fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
@@ -750,5 +774,61 @@ mod tests {
         );
         assert!(act.is_none());
         assert!(ui_state.error.is_some());
+    }
+
+    #[test]
+    fn idle_pill_is_hidden_when_no_agent_is_connected_and_shown_on_connect_or_unread() {
+        let ctx = egui::Context::default();
+        let p = Theme::default().palette();
+        let view = idle_view();
+        let mut chat = empty_chat();
+        let mut ui_state = AgentChatUiState::default();
+
+        // No agent connected, no unread, closed -> nothing drawn at all.
+        let (_, shapes_disconnected) = run_frame_with_connected(&ctx, &p, vec![], &view, &chat, &mut ui_state, false);
+        assert_eq!(
+            shapes_disconnected, 0,
+            "idle Agent pill must stay hidden when no agent is connected"
+        );
+
+        // Agent connects -> compact Agent pill appears.
+        let (_, shapes_connected) = run_frame_with_connected(&ctx, &p, vec![], &view, &chat, &mut ui_state, true);
+        assert!(shapes_connected > 0, "idle Agent pill should appear once an agent is connected");
+
+        // Agent disconnects -> pill hides again.
+        let (_, shapes_after_disconnect) = run_frame_with_connected(&ctx, &p, vec![], &view, &chat, &mut ui_state, false);
+        assert_eq!(shapes_after_disconnect, 0, "idle Agent pill should hide again after disconnect");
+
+        // Unread reply while disconnected -> pill stays visible so the human does not miss it.
+        chat.unread_for_human = 1;
+        let (_, shapes_unread) = run_frame_with_connected(&ctx, &p, vec![], &view, &chat, &mut ui_state, false);
+        assert!(shapes_unread > 0, "Agent pill should stay visible while unread replies remain");
+        chat.unread_for_human = 0;
+
+        // Manual shortcut (Ctrl+Shift+O) still opens and closes the drawer when disconnected.
+        let toggle_chord = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        let (_, shapes_opened) = run_frame_with_connected(
+            &ctx,
+            &p,
+            vec![key_event(egui::Key::O, toggle_chord)],
+            &view,
+            &chat,
+            &mut ui_state,
+            false,
+        );
+        assert!(ui_state.open);
+        assert!(shapes_opened > 0);
+
+        let (_, shapes_reclosed) = run_frame_with_connected(
+            &ctx,
+            &p,
+            vec![key_event(egui::Key::O, toggle_chord)],
+            &view,
+            &chat,
+            &mut ui_state,
+            false,
+        );
+        assert!(!ui_state.open);
+        assert_eq!(shapes_reclosed, 0, "closing drawer while disconnected should hide the pill again");
     }
 }

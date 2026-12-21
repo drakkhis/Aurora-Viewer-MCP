@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
@@ -157,6 +158,7 @@ struct BusState {
 pub struct EventBus {
     state: Mutex<BusState>,
     tx: broadcast::Sender<Arc<McpEvent>>,
+    has_subscriptions: AtomicBool,
 }
 
 impl Default for EventBus {
@@ -175,7 +177,33 @@ impl EventBus {
                 sessions: HashMap::new(),
             }),
             tx,
+            has_subscriptions: AtomicBool::new(false),
         }
+    }
+
+    fn refresh_has_subscriptions(&self, st: &BusState) {
+        let any = st.sessions.values().any(|s| !s.sources.is_empty() || !s.resource_subs.is_empty());
+        self.has_subscriptions.store(any, Ordering::Release);
+    }
+
+    /// Lock-free check: `true` if any session currently holds at least one
+    /// event or resource subscription.
+    pub fn has_any_subscriptions(&self) -> bool {
+        self.has_subscriptions.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if any of `session_ids` currently holds at least one
+    /// active event or resource subscription.
+    pub fn any_session_subscribed<'a>(&self, session_ids: impl IntoIterator<Item = &'a str>) -> bool {
+        if !self.has_any_subscriptions() {
+            return false;
+        }
+        let st = self.state.lock();
+        session_ids.into_iter().any(|sid| {
+            st.sessions
+                .get(sid)
+                .is_some_and(|s| !s.sources.is_empty() || !s.resource_subs.is_empty())
+        })
     }
 
     /// Always buffers the event and broadcasts it on the async channel so
@@ -228,7 +256,9 @@ impl EventBus {
             sub.sources.insert(norm);
         }
         sub.last_seen = now;
-        sorted_sources(&sub.sources)
+        let out = sorted_sources(&sub.sources);
+        self.refresh_has_subscriptions(&st);
+        out
     }
 
     /// Removes `source` (or clears all when `"*"` / `"all"`) for `session_id` only.
@@ -245,7 +275,9 @@ impl EventBus {
             sub.sources.remove(&norm);
         }
         sub.last_seen = now;
-        sorted_sources(&sub.sources)
+        let out = sorted_sources(&sub.sources);
+        self.refresh_has_subscriptions(&st);
+        out
     }
 
     pub fn session_sources(&self, session_id: &str) -> Vec<String> {
@@ -361,7 +393,9 @@ impl EventBus {
         });
         sub.resource_subs.insert(uri.to_owned());
         sub.last_seen = now;
-        sorted_sources(&sub.resource_subs)
+        let out = sorted_sources(&sub.resource_subs);
+        self.refresh_has_subscriptions(&st);
+        out
     }
 
     pub fn unsubscribe_resource(&self, session_id: &str, uri: &str) -> Vec<String> {
@@ -371,7 +405,9 @@ impl EventBus {
         };
         sub.resource_subs.remove(uri);
         sub.last_seen = Instant::now();
-        sorted_sources(&sub.resource_subs)
+        let out = sorted_sources(&sub.resource_subs);
+        self.refresh_has_subscriptions(&st);
+        out
     }
 
     /// Returns any subscribed resource URIs for `session_id` affected by `source`.
@@ -389,7 +425,12 @@ impl EventBus {
     }
 
     pub fn remove_session(&self, session_id: &str) -> bool {
-        self.state.lock().sessions.remove(session_id).is_some()
+        let mut st = self.state.lock();
+        let removed = st.sessions.remove(session_id).is_some();
+        if removed {
+            self.refresh_has_subscriptions(&st);
+        }
+        removed
     }
 
     /// Replays buffered events with `seq > after_seq` (for Streamable HTTP `Last-Event-ID`).

@@ -37,4 +37,6 @@ pub use lsd::LinksetDataStore;
 pub use policy::{ApprovalQueue, McpPolicy, PendingApprovalView, PolicyMode, destructive_hints_enabled};
 pub use rate_limit::{RateBucket, RateLimiter};
 pub use router::{McpProfile, McpRouter, ToolAnnotations, ToolDefinition, all_tool_definitions, list_tools_for_profile};
-pub use server::{MCP_PROTOCOL_VERSION, McpServerHandle, SUPPORTED_PROTOCOL_VERSIONS, negotiate_protocol_version, spawn_server};
+pub use server::{
+    ClientTracker, MCP_PROTOCOL_VERSION, McpServerHandle, SUPPORTED_PROTOCOL_VERSIONS, negotiate_protocol_version, spawn_server,
+};

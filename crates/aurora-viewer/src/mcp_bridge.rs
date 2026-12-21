@@ -5203,6 +5203,7 @@ impl App {
         let approvals = h.approvals.clone();
         let human_chat = h.human_chat.clone();
         let pending_hint = h.policy.mode == aurora_mcp::PolicyMode::Supervised && approvals.has_pending();
+        let agent_connected = h.has_active_agents();
 
         let view = if leases.has_ui_activity() {
             leases.view()
@@ -5242,6 +5243,7 @@ impl App {
             pending_approval.as_ref(),
             &chat_snapshot,
             &mut self.mcp_bridge.agent_chat_ui,
+            agent_connected,
         );
         if self.mcp_bridge.agent_chat_ui.open != chat_open {
             ctx.request_repaint();

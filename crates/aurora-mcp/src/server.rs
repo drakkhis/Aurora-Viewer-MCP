@@ -6,10 +6,13 @@
 use crate::bridge::{DEFAULT_MCP_PORT, McpRequestEnvelope};
 use crate::events::EventBus;
 use crate::router::{McpProfile, McpRouter};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
@@ -39,6 +42,150 @@ const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BATCH_SIZE: usize = 64;
 const MAX_SSE_CONNECTIONS: usize = 32;
+/// How long an MCP session stays considered actively interacting after its
+/// last tool/resource/prompt call if it does not explicitly disconnect.
+const ACTIVE_SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
+const MAX_TRACKED_ACTIVE_SESSIONS: usize = 256;
+
+/// Returns `true` for JSON-RPC methods that represent active agent interaction
+/// with the viewer, excluding passive startup discovery (`initialize`,
+/// `*/list`) and keepalives (`ping`).
+fn is_active_agent_method(method: &str) -> bool {
+    matches!(method, "tools/call" | "resources/read" | "resources/subscribe" | "prompts/get")
+}
+
+/// Tracks actively interacting MCP agents (explicit event-stream subscribers,
+/// live SSE streams with active event/resource subscriptions, and sessions with
+/// recent tool/resource/prompt calls) so the viewer UI hides the idle `Agent`
+/// pill when an MCP proxy is merely sitting idle in the background while
+/// keeping always-on listening agents visible indefinitely.
+pub struct ClientTracker {
+    active_sse_count: AtomicUsize,
+    passive_sse_count: AtomicUsize,
+    passive_sse_sessions: Mutex<HashMap<String, usize>>,
+    active_session_count: AtomicUsize,
+    active_sessions: Mutex<HashMap<String, Instant>>,
+    session_idle_ttl: Duration,
+}
+
+impl Default for ClientTracker {
+    fn default() -> Self {
+        Self::with_idle_ttl(ACTIVE_SESSION_IDLE_TTL)
+    }
+}
+
+impl ClientTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_idle_ttl(session_idle_ttl: Duration) -> Self {
+        Self {
+            active_sse_count: AtomicUsize::new(0),
+            passive_sse_count: AtomicUsize::new(0),
+            passive_sse_sessions: Mutex::new(HashMap::new()),
+            active_session_count: AtomicUsize::new(0),
+            active_sessions: Mutex::new(HashMap::new()),
+            session_idle_ttl,
+        }
+    }
+
+    /// Registers an SSE stream. Streams with explicit `?sources=...` count as
+    /// active subscribers immediately; passive streams (such as
+    /// `aurora-mcp-stdio`'s default push listener) stay hidden while they hold
+    /// no subscriptions, stay permanently visible while their session holds an
+    /// active event/resource subscription, and clear their session immediately
+    /// when the TCP stream closes.
+    fn enter_sse(self: &Arc<Self>, session_id: String, counts_as_active: bool) -> SseClientGuard {
+        if counts_as_active {
+            self.active_sse_count.fetch_add(1, Ordering::AcqRel);
+        } else {
+            let mut map = self.passive_sse_sessions.lock();
+            *map.entry(session_id.clone()).or_insert(0) += 1;
+            self.passive_sse_count.fetch_add(1, Ordering::AcqRel);
+        }
+        SseClientGuard {
+            tracker: Arc::clone(self),
+            session_id,
+            counts_as_active,
+        }
+    }
+
+    pub fn note_active_session(&self, session_id: &str) {
+        let now = Instant::now();
+        let mut sessions = self.active_sessions.lock();
+        if sessions.len() >= MAX_TRACKED_ACTIVE_SESSIONS && !sessions.contains_key(session_id) {
+            sessions.retain(|_, last| now.saturating_duration_since(*last) < self.session_idle_ttl);
+            if sessions.len() >= MAX_TRACKED_ACTIVE_SESSIONS
+                && let Some(oldest_key) = sessions.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| k.clone())
+            {
+                sessions.remove(&oldest_key);
+            }
+        }
+        sessions.insert(session_id.to_owned(), now);
+        self.active_session_count.store(sessions.len(), Ordering::Release);
+    }
+
+    pub fn remove_session(&self, session_id: &str) {
+        let mut sessions = self.active_sessions.lock();
+        if sessions.remove(session_id).is_some() {
+            self.active_session_count.store(sessions.len(), Ordering::Release);
+        }
+    }
+
+    /// Returns `true` when an explicit SSE subscriber is connected, an open
+    /// SSE stream has an active event or resource subscription on `events`, or
+    /// a session has actively interacted within the idle TTL. Lock-free in the
+    /// common cases (explicit subscriber, idle proxy with no subscriptions, or
+    /// zero active sessions).
+    pub fn has_active_agents(&self, events: &EventBus) -> bool {
+        if self.active_sse_count.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        if self.passive_sse_count.load(Ordering::Acquire) > 0 && events.has_any_subscriptions() {
+            let sse = self.passive_sse_sessions.lock();
+            if events.any_session_subscribed(sse.keys().map(String::as_str)) {
+                return true;
+            }
+        }
+        if self.active_session_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut sessions = self.active_sessions.lock();
+        sessions.retain(|_, last| now.saturating_duration_since(*last) < self.session_idle_ttl);
+        let remaining = sessions.len();
+        self.active_session_count.store(remaining, Ordering::Release);
+        remaining > 0
+    }
+}
+
+struct SseClientGuard {
+    tracker: Arc<ClientTracker>,
+    session_id: String,
+    counts_as_active: bool,
+}
+
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        if self.counts_as_active {
+            self.tracker.active_sse_count.fetch_sub(1, Ordering::AcqRel);
+        } else {
+            let mut map = self.tracker.passive_sse_sessions.lock();
+            if let Some(count) = map.get_mut(&self.session_id) {
+                if *count <= 1 {
+                    map.remove(&self.session_id);
+                } else {
+                    *count -= 1;
+                }
+            }
+            self.tracker.passive_sse_count.fetch_sub(1, Ordering::AcqRel);
+        }
+        // Clear any active-session entry for this client immediately when its
+        // SSE stream closes instead of waiting for the idle TTL.
+        self.tracker.remove_session(&self.session_id);
+    }
+}
 
 pub struct McpServerHandle {
     pub bind_addr: SocketAddr,
@@ -53,6 +200,8 @@ pub struct McpServerHandle {
     pub approvals: Arc<crate::policy::ApprovalQueue>,
     /// Local-only two-way chat between the human operator and MCP agents.
     pub human_chat: Arc<crate::human_chat::HumanChat>,
+    /// Connected MCP client tracker (live SSE streams + recent HTTP sessions).
+    pub clients: Arc<ClientTracker>,
     /// The bearer token clients must send (None: AURORA_MCP_NO_AUTH=1).
     pub auth_token: Option<String>,
     /// Where the token was published for the stdio proxy.
@@ -62,6 +211,12 @@ pub struct McpServerHandle {
 impl McpServerHandle {
     pub fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Returns `true` while at least one MCP agent is actively interacting or
+    /// subscribed on a live event stream.
+    pub fn has_active_agents(&self) -> bool {
+        self.clients.has_active_agents(&self.events)
     }
 }
 
@@ -204,6 +359,8 @@ pub fn spawn_server(
     let policy = router.policy.clone();
     let approvals = router.approvals.clone();
     let human_chat = router.human_chat.clone();
+    let clients = Arc::new(ClientTracker::new());
+    let server_clients = Arc::clone(&clients);
     let sse_slots = Arc::new(Semaphore::new(MAX_SSE_CONNECTIONS));
     let conn_slots = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -234,6 +391,7 @@ pub fn spawn_server(
                         continue;
                     };
                     let router = router.clone();
+                    let clients = server_clients.clone();
                     let sse_slots = sse_slots.clone();
                     let token = server_token.clone();
                     let mut conn_shutdown = shutdown_rx.clone();
@@ -241,7 +399,7 @@ pub fn spawn_server(
                         let _conn_permit = conn_permit;
                         let _ = tokio::select! {
                             _ = conn_shutdown.changed() => Ok(()),
-                            res = handle_http_connection(stream, router, sse_slots, token) => res,
+                            res = handle_http_connection(stream, router, clients, sse_slots, token) => res,
                         };
                     });
                 }
@@ -258,6 +416,7 @@ pub fn spawn_server(
         policy,
         approvals,
         human_chat,
+        clients,
         auth_token,
         token_path,
     })
@@ -302,6 +461,7 @@ async fn read_line_limited(reader: &mut BufReader<TcpStream>, max_bytes: usize) 
 async fn handle_http_connection(
     stream: TcpStream,
     router: Arc<McpRouter>,
+    clients: Arc<ClientTracker>,
     sse_slots: Arc<Semaphore>,
     expected_token: Arc<Option<String>>,
 ) -> std::io::Result<()> {
@@ -468,6 +628,7 @@ async fn handle_http_connection(
         if method == "DELETE" && path.starts_with("/mcp") {
             if let Some(sid) = header_session_id.as_deref() {
                 router.events.remove_session(sid);
+                clients.remove_session(sid);
             }
             let conn = if client_keep_alive { "keep-alive" } else { "close" };
             let resp = format!("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: {conn}\r\n\r\n");
@@ -502,9 +663,10 @@ async fn handle_http_connection(
                 stream.write_all(b"event: endpoint\ndata: /message\n\n").await?;
             }
             stream.flush().await?;
+            let _sse_guard = clients.enter_sse(eff_session.clone(), explicit_sources.is_some());
 
             async fn emit_sse_event(
-                stream: &mut TcpStream,
+                stream: &mut (impl AsyncWriteExt + Unpin),
                 router: &McpRouter,
                 eff_session: &str,
                 explicit_sources: Option<&[String]>,
@@ -539,29 +701,41 @@ async fn handle_http_connection(
 
             // Subscribe before replaying so events emitted concurrently are never lost.
             let mut rx = router.events.subscribe_broadcast();
+            let (mut read_half, mut write_half) = stream.split();
             let mut min_live_seq = last_event_id.unwrap_or(0);
             if let Some(after_seq) = last_event_id {
                 for ev in router.events.replay_after(after_seq, 200) {
                     min_live_seq = min_live_seq.max(ev.seq);
-                    if !emit_sse_event(&mut stream, &router, &eff_session, explicit_sources.as_deref(), &ev).await {
+                    if !emit_sse_event(&mut write_half, &router, &eff_session, explicit_sources.as_deref(), &ev).await {
                         return Ok(());
                     }
                 }
             }
 
+            let mut eof_buf = [0u8; 64];
             loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        if last_event_id.is_some() && ev.seq <= min_live_seq {
-                            continue;
-                        }
-                        min_live_seq = min_live_seq.max(ev.seq);
-                        if !emit_sse_event(&mut stream, &router, &eff_session, explicit_sources.as_deref(), &ev).await {
-                            break;
+                tokio::select! {
+                    read_res = read_half.read(&mut eof_buf) => {
+                        match read_res {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => continue,
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    recv_res = rx.recv() => {
+                        match recv_res {
+                            Ok(ev) => {
+                                if last_event_id.is_some() && ev.seq <= min_live_seq {
+                                    continue;
+                                }
+                                min_live_seq = min_live_seq.max(ev.seq);
+                                if !emit_sse_event(&mut write_half, &router, &eff_session, explicit_sources.as_deref(), &ev).await {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
                 }
             }
             return Ok(());
@@ -627,6 +801,12 @@ async fn handle_http_connection(
                 Value::Array(batch) => batch.iter().any(|m| m.get("method").and_then(Value::as_str) == Some("initialize")),
                 obj => obj.get("method").and_then(Value::as_str) == Some("initialize"),
             };
+            let has_active_interaction = match &parsed {
+                Value::Array(batch) => batch
+                    .iter()
+                    .any(|m| m.get("method").and_then(Value::as_str).is_some_and(is_active_agent_method)),
+                obj => obj.get("method").and_then(Value::as_str).is_some_and(is_active_agent_method),
+            };
             let session_id = header_session_id.unwrap_or_else(|| {
                 if is_init {
                     Uuid::new_v4().to_string()
@@ -634,6 +814,9 @@ async fn handle_http_connection(
                     "default".to_owned()
                 }
             });
+            if has_active_interaction {
+                clients.note_active_session(&session_id);
+            }
 
             let reply_opt = if let Value::Array(batch) = parsed {
                 let mut replies = Vec::new();
@@ -1299,6 +1482,159 @@ mod tests {
             String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 431"),
             "expected 431, got: {}",
             String::from_utf8_lossy(&resp2)
+        );
+    }
+
+    #[tokio::test]
+    async fn client_tracker_reflects_active_interactions_and_ignores_idle_proxies() {
+        let (tx, _rx) = create_bridge_channels();
+        let handle = spawn_server(&tokio::runtime::Handle::current(), tx, Some(0)).expect("spawn server");
+        let addr = handle.bind_addr;
+        let token = handle.auth_token.clone();
+        let auth = token
+            .as_deref()
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+
+        // Freshly started server has no active agents.
+        assert!(!handle.has_active_agents());
+
+        // Unauthenticated /health probe must not count as an active agent.
+        let mut health = TcpStream::connect(addr).await.expect("connect health");
+        health
+            .write_all(format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut health_resp = Vec::new();
+        health.read_to_end(&mut health_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&health_resp).starts_with("HTTP/1.1 200 OK"));
+        assert!(!handle.has_active_agents(), "/health must not mark an agent active");
+
+        // Passive startup discovery (initialize, tools/list, ping) and passive
+        // background SSE (like idle aurora-mcp-stdio) must NOT show the pill.
+        let init_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": MCP_PROTOCOL_VERSION }
+        }))
+        .unwrap();
+        let (init_headers, _) = post_raw_with_headers(addr, token.as_deref(), None, "application/json", &init_req).await;
+        let sess = init_headers
+            .lines()
+            .find_map(|l| l.strip_prefix("Mcp-Session-Id: ").map(|s| s.trim().to_owned()))
+            .expect("Mcp-Session-Id header");
+        assert!(!handle.has_active_agents(), "initialize alone must not mark an agent active");
+
+        for (id, method) in [(2, "tools/list"), (3, "resources/list"), (4, "ping")] {
+            let req = serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": id, "method": method })).unwrap();
+            let _ = post_raw_with_headers(addr, token.as_deref(), Some(&sess), "application/json", &req).await;
+            assert!(!handle.has_active_agents(), "{method} alone must not mark an agent active");
+        }
+
+        // Passive SSE stream (no explicit ?sources=...) stays inactive until a real call arrives.
+        let mut passive_sse = TcpStream::connect(addr).await.expect("connect passive sse");
+        let passive_req = format!("GET /mcp HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\nMcp-Session-Id: {sess}\r\n{auth}\r\n");
+        passive_sse.write_all(passive_req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(1), passive_sse.read(&mut buf))
+            .await
+            .expect("sse headers timeout")
+            .expect("sse read ok");
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200 OK"));
+        assert!(!handle.has_active_agents(), "idle background SSE stream must stay hidden");
+
+        // An actual tools/call marks the session active immediately.
+        let call_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "capabilities", "arguments": {} }
+        }))
+        .unwrap();
+        let _ = post_raw_with_headers(addr, token.as_deref(), Some(&sess), "application/json", &call_req).await;
+        assert!(handle.has_active_agents(), "tools/call should mark an agent active");
+
+        // Closing the SSE stream clears the matching active session immediately.
+        drop(passive_sse);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while handle.has_active_agents() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !handle.has_active_agents(),
+            "closing SSE stream should immediately clear active state"
+        );
+
+        // HTTP-only tools/call is cleared immediately on DELETE /mcp.
+        let _ = post_raw_with_headers(addr, token.as_deref(), Some(&sess), "application/json", &call_req).await;
+        assert!(handle.has_active_agents());
+        let mut del = TcpStream::connect(addr).await.expect("connect delete");
+        let del_req = format!("DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\nMcp-Session-Id: {sess}\r\n{auth}Connection: close\r\n\r\n");
+        del.write_all(del_req.as_bytes()).await.unwrap();
+        let mut del_resp = Vec::new();
+        del.read_to_end(&mut del_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&del_resp).starts_with("HTTP/1.1 204 No Content"));
+        assert!(!handle.has_active_agents(), "DELETE /mcp should clear the active session");
+
+        // Explicit SSE event subscriber (?sources=human) counts as active while connected.
+        let mut explicit_sse = TcpStream::connect(addr).await.expect("connect explicit sse");
+        let explicit_req = format!("GET /sse?sources=human HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n");
+        explicit_sse.write_all(explicit_req.as_bytes()).await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(1), explicit_sse.read(&mut buf))
+            .await
+            .expect("explicit sse headers timeout")
+            .expect("explicit sse read ok");
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200 OK"));
+        assert!(handle.has_active_agents(), "explicit ?sources=... SSE subscriber should be active");
+        drop(explicit_sse);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while handle.has_active_agents() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !handle.has_active_agents(),
+            "closing explicit SSE subscriber should immediately clear active state"
+        );
+    }
+
+    #[test]
+    fn client_tracker_expires_idle_active_sessions_but_keeps_subscribed_sse_listeners() {
+        let events = EventBus::new();
+        let tracker = Arc::new(ClientTracker::with_idle_ttl(Duration::from_millis(30)));
+        assert!(!tracker.has_active_agents(&events));
+
+        // 1. HTTP-only session expires after the idle TTL.
+        tracker.note_active_session("http-only-1");
+        assert!(tracker.has_active_agents(&events));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!tracker.has_active_agents(&events));
+
+        // 2. Passive SSE stream without subscriptions stays hidden.
+        let sse_guard = tracker.enter_sse("always-on-1".into(), false);
+        assert!(!tracker.has_active_agents(&events));
+
+        // 3. Subscribing to "human" events keeps the open SSE session active
+        // indefinitely — even after the short idle TTL has elapsed.
+        events.subscribe_session("always-on-1", "human");
+        assert!(tracker.has_active_agents(&events));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            tracker.has_active_agents(&events),
+            "subscribed SSE listener must not time out while open"
+        );
+
+        // 4. Unsubscribing clears it immediately; subscribing to a resource
+        // re-activates it until the SSE stream closes.
+        events.unsubscribe_session("always-on-1", "*");
+        assert!(!tracker.has_active_agents(&events));
+
+        events.subscribe_resource("always-on-1", "aurora://human_chat/recent");
+        assert!(tracker.has_active_agents(&events));
+        drop(sse_guard);
+        assert!(
+            !tracker.has_active_agents(&events),
+            "closing the SSE stream must clear active state even if resource_subs remain"
         );
     }
 }

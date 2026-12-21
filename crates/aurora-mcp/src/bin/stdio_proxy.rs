@@ -75,6 +75,7 @@ fn main() {
     let session_id = Arc::new(uuid::Uuid::new_v4().to_string());
     let tokens = Arc::new(TokenCache::new(port));
     let stop_push = Arc::new(AtomicBool::new(false));
+    let ever_connected = Arc::new(AtomicBool::new(false));
     let push_enabled = std::env::var("AURORA_MCP_STDIO_PUSH")
         .ok()
         .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"));
@@ -83,7 +84,8 @@ fn main() {
         let push_session = Arc::clone(&session_id);
         let push_tokens = Arc::clone(&tokens);
         let push_stop = Arc::clone(&stop_push);
-        std::thread::spawn(move || run_sse_listener(addr, push_stdout, push_session, push_tokens, push_stop));
+        let push_connected = Arc::clone(&ever_connected);
+        std::thread::spawn(move || run_sse_listener(addr, push_stdout, push_session, push_tokens, push_stop, push_connected));
     }
 
     let (work_tx, work_rx) = mpsc::sync_channel::<WorkItem>(WORK_QUEUE_CAP);
@@ -94,6 +96,7 @@ fn main() {
         let stdout = Arc::clone(&stdout);
         let session_id = Arc::clone(&session_id);
         let tokens = Arc::clone(&tokens);
+        let worker_connected = Arc::clone(&ever_connected);
         let handle = std::thread::Builder::new().name(format!("aurora-stdio-{idx}")).spawn(move || {
             let mut conn: Option<BufReader<TcpStream>> = None;
             loop {
@@ -109,8 +112,13 @@ fn main() {
                 let params = item.parsed.get("params").cloned().unwrap_or_else(|| json!({}));
                 let timeout = if method == "tools/call" { TOOL_CALL_TIMEOUT } else { OTHER_TIMEOUT };
                 match forward_http(addr, item.body.as_bytes(), &session_id, timeout, &tokens, &mut conn) {
-                    Ok(Some(reply_body)) if !reply_body.trim().is_empty() => write_line(&stdout, reply_body.trim()),
-                    Ok(_) => {}
+                    Ok(Some(reply_body)) if !reply_body.trim().is_empty() => {
+                        worker_connected.store(true, Ordering::Relaxed);
+                        write_line(&stdout, reply_body.trim());
+                    }
+                    Ok(_) => {
+                        worker_connected.store(true, Ordering::Relaxed);
+                    }
                     Err(e) => {
                         if id.is_none() || method.starts_with("notifications/") {
                             continue;
@@ -163,6 +171,24 @@ fn main() {
         let _ = h.join();
     }
     stop_push.store(true, Ordering::Relaxed);
+    if ever_connected.load(Ordering::Relaxed) {
+        send_session_delete(addr, &session_id, &tokens);
+    }
+}
+
+fn send_session_delete(addr: SocketAddr, session_id: &str, tokens: &TokenCache) {
+    // proxy-guard: loopback-only MCP stdio proxy connecting to 127.0.0.1
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let auth_line = tokens.get().map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    let req = format!("DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\n{auth_line}Mcp-Session-Id: {session_id}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_ok() && stream.flush().is_ok() {
+        let mut buf = [0u8; 128];
+        let _ = stream.read(&mut buf);
+    }
 }
 
 fn sleep_interruptible(stop_push: &AtomicBool, total: Duration) {
@@ -180,6 +206,7 @@ fn run_sse_listener(
     session_id: Arc<String>,
     tokens: Arc<TokenCache>,
     stop_push: Arc<AtomicBool>,
+    ever_connected: Arc<AtomicBool>,
 ) {
     let mut last_event_id: Option<u64> = None;
     while !stop_push.load(Ordering::Relaxed) {
@@ -246,6 +273,7 @@ fn run_sse_listener(
             sleep_interruptible(&stop_push, Duration::from_secs(2));
             continue;
         }
+        ever_connected.store(true, Ordering::Relaxed);
 
         // Stream SSE events and forward JSON-RPC notifications/* to stdio.
         let mut event_id: Option<u64> = None;
