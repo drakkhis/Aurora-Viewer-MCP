@@ -74,6 +74,7 @@ pub enum RollbackAction {
     RestoreEnvironment {
         time_of_day: u8,
     },
+    StopVoiceTransmit,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -237,6 +238,8 @@ pub enum ViewerRequest {
         allow_flying: bool,
         stop_distance: f32,
         timeout_ms: u64,
+        #[serde(default)]
+        op_id: u64,
     },
     NavMovementStatus,
     NavStop,
@@ -247,6 +250,8 @@ pub enum ViewerRequest {
     NavTeleport {
         region_name: Option<String>,
         position: [f32; 3],
+        #[serde(default)]
+        op_id: u64,
     },
     RlvaExecute {
         commands: Vec<String>,
@@ -801,9 +806,14 @@ pub enum ViewerRequest {
     },
     TeleportLandmark {
         item_id: Uuid,
+        #[serde(default)]
+        op_id: u64,
     },
     SetHome,
-    TeleportHome,
+    TeleportHome {
+        #[serde(default)]
+        op_id: u64,
+    },
 
     // Phase 12 (MCP Phase 5): C5 Building, Scripting & Inventory Organization
     PrimDuplicate {
@@ -1069,7 +1079,7 @@ impl ViewerRequest {
             | ViewerRequest::LandmarkCreate { .. }
             | ViewerRequest::TeleportLandmark { .. }
             | ViewerRequest::SetHome
-            | ViewerRequest::TeleportHome
+            | ViewerRequest::TeleportHome { .. }
             | ViewerRequest::PrimDuplicate { .. }
             | ViewerRequest::PrimSelect { .. }
             | ViewerRequest::LinksetTransform { .. }
@@ -1088,15 +1098,14 @@ impl ViewerRequest {
     }
 }
 
-fn is_readonly_viewer_call(api: &str, operation: &str) -> bool {
+pub(crate) fn is_readonly_viewer_call(api: &str, operation: &str) -> bool {
     let op = operation.to_ascii_lowercase();
     matches!(
         (api, op.as_str()),
         ("LLAppViewer", "getstatus" | "getversion")
             | ("LLViewerControl", "get" | "list")
-            | ("LLAgent", "getposition" | "getstatus" | "getgroups")
-            | ("LLWorld", "getobjects" | "getavatars" | "getregion")
-            | ("LLInventory", "search" | "browse" | "getworn")
+            | ("LLAgent", "getposition")
+            | ("LLFloaterReg", "list")
     )
 }
 

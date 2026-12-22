@@ -222,7 +222,55 @@ impl ContentsCopies {
 }
 
 impl App {
+    /// Removes items listed in the Open window (asked or confirmed):
+    /// `contents_delete::delete_open_now`, then the window's selection
+    /// empties, only now, so a Cancel keeps it, as in Firestorm.
+    fn remove_open_contents(&mut self, object: uuid::Uuid, ids: &[uuid::Uuid]) -> Result<(), String> {
+        let mut open = self.interactions.contents.as_mut();
+        let done = crate::build::ui::contents_delete::delete_open_now(&mut self.build, &self.world, open.as_deref_mut(), object, ids)
+            .map_err(|refused| refused.text().to_owned())?;
+        if !done && open.as_ref().is_some_and(|contents| !matches!(&contents.result, Some(Ok(_)))) {
+            return Err(aurora_i18n::tr!("build-contents-delete-unavailable").to_owned());
+        }
+        if done {
+            ui::object_actions::contents_deselect(&self.egui_ctx, object);
+            self.flush_build();
+        }
+        Ok(())
+    }
+
+    /// The DeleteItems dialog of an object's contents, whichever window
+    /// asked it, drawn each frame (the Open window lives without the build
+    /// floater). "Do not show again" turns the inventory's confirmation off,
+    /// as the shared ignore box does in Firestorm. A question whose window
+    /// closed goes with it.
+    pub(super) fn contents_delete_dialog(&mut self, ctx: &egui::Context) {
+        use crate::build::ui::contents_delete;
+        self.build.confirm_contents_delete = self.settings.inventory.confirm_delete;
+        let open_window = self.interactions.contents.as_ref().map(|c| c.target.object);
+        contents_delete::drop_if_window_gone(&mut self.build, &self.world, open_window);
+        let Some(delete) = contents_delete::show(ctx, &self.palette, &mut self.build) else {
+            return;
+        };
+        if delete.dont_ask {
+            self.settings.inventory.confirm_delete = false;
+            self.settings.save();
+        }
+        let done = if delete.open_window {
+            self.remove_open_contents(delete.object, &delete.items)
+        } else {
+            let done = contents_delete::delete_now(&mut self.build, &self.world, delete.object, &delete.items)
+                .map_err(|refused| refused.text().to_owned());
+            self.flush_build();
+            done
+        };
+        if let Err(reason) = done {
+            self.contents_copy_alert(reason);
+        }
+    }
+
     pub(super) fn apply_contents_action(&mut self, action: ui::object_actions::ContentsAction) {
+        self.build.confirm_contents_delete = self.settings.inventory.confirm_delete;
         use ui::object_actions::ContentsAction;
         match action {
             ContentsAction::Script(object, item) => self.open_script(aurora_net::scripts::ScriptTarget { object, item }),
@@ -243,11 +291,23 @@ impl App {
                 if !ids.iter().all(|id| items.iter().any(|item| item.id == *id)) {
                     return;
                 }
-                for id in &ids {
-                    self.build.remove_item(&self.world, idx, *id);
+                // the DeleteItems question first, as in Build › Contents
+                // (build::ui::contents_delete)
+                let name = match &ids[..] {
+                    [one] => items
+                        .iter()
+                        .find(|item| item.id == *one)
+                        .map(|item| item.name.clone())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let delete = crate::build::ui::contents_delete::ContentsDelete::new(object, ids, name, true);
+                if let Some(now) = crate::build::ui::contents_delete::ask(&mut self.build, delete) {
+                    // checked above: the object can be modified
+                    if let Err(reason) = self.remove_open_contents(now.object, &now.items) {
+                        self.contents_copy_alert(reason);
+                    }
                 }
-                items.retain(|item| !ids.contains(&item.id));
-                self.flush_build();
             }
             ContentsAction::Drop(object, ids, ctrl) => {
                 let Some(idx) = self.world.objects.index_of_uuid(&object) else {
@@ -272,6 +332,7 @@ impl App {
     }
 
     fn contents_copy_failed(&mut self, request: Uuid, text: String) {
+        self.mcp_on_contents_copy_failed(request, text.clone());
         self.inventory_ui.finish_contents_copy(request, text.clone(), false, Instant::now());
         self.contents_copy_alert(text);
     }
@@ -337,7 +398,8 @@ impl App {
     /// createNewCategory under the root, or under Clothing for a copy to wear.
     /// MCP (object_copy_contents_to_inventory): "Copy to Inventory" without the
     /// move warning (the agent asked for exactly this; no-copy items move, as
-    /// in the window). Answers the new folder's id, or why it cannot.
+    /// in the window). Answers the copy request id (so MCP awaits the real
+    /// folder id or failure), or why it cannot start.
     pub(crate) fn mcp_copy_contents(
         &mut self,
         object: Uuid,
@@ -384,7 +446,6 @@ impl App {
         let Some(aurora_net::inventory::operations::Operation::Folder { id: folder, .. }) = change.operations.first() else {
             return None;
         };
-        let folder_id = *folder;
         log::info!("contents copy: folder for {} item(s) of {}", request.items.len(), request.object);
         self.contents_copies.folders.insert(
             id,
@@ -396,7 +457,7 @@ impl App {
             },
         );
         self.send(NetCommand::EditInventory { request: id, change });
-        Some(folder_id)
+        Some(id)
     }
 
     /// The folder is there: every item goes into it (MoveTaskInventory, one
@@ -490,6 +551,7 @@ impl App {
         self.contents_copies
             .copies
             .push(PendingCopy::new(id, folder, &request, Instant::now()));
+        self.mcp_on_contents_copy_created(id, folder);
     }
 
     /// LLInventoryCopyAndWearObserver: the folder is worn once it holds as

@@ -40,9 +40,17 @@ const MCP_STATUS_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(500);
 const MCP_RADAR_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MCP_OBJECT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MCP_VOICE_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const MAX_SCRIPT_FINGERPRINTS: usize = 512;
 const MAX_LSD_STORES: usize = 128;
 const MAX_MESH_TEXTURES_CONFIGURED: usize = 256;
+
+fn script_source_fingerprint(source_code: &str) -> (usize, String) {
+    use sha2::Digest;
+    let sha256 = sha2::Sha256::digest(source_code.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    (source_code.len(), sha256)
+}
 
 fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     let n = needle_lower.as_bytes();
@@ -170,6 +178,8 @@ struct PendingScriptCompile {
     object_uuid: Uuid,
     item_id: Uuid,
     script_name: String,
+    source_bytes: usize,
+    source_sha256: String,
     running: bool,
     started_at: Instant,
     reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
@@ -284,6 +294,8 @@ struct PendingScriptCreation {
     known_script_ids: HashSet<Uuid>,
     script_name: String,
     source_code: String,
+    source_bytes: usize,
+    source_sha256: String,
     compile: aurora_net::scripts::CompileTarget,
     running: bool,
     experience: Uuid,
@@ -306,6 +318,15 @@ struct PendingNotecardCreate {
     reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
+struct PendingNotecardSave {
+    object_local_id: Option<u32>,
+    item_id: Uuid,
+    name: Option<String>,
+    bytes: usize,
+    started_at: Instant,
+    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+}
+
 struct PendingNotecardDrop {
     local_id: u32,
     object_uuid: Uuid,
@@ -321,6 +342,7 @@ struct PendingNotecardDrop {
 /// A walk started through MCP and how it ended.
 #[derive(Debug, Clone)]
 struct McpWalk {
+    op_id: u64,
     target: Vec3,
     stop_distance: f32,
     deadline: Option<Instant>,
@@ -334,10 +356,10 @@ pub struct McpBridge {
     /// The MCP camera holds the free camera (set_free_view): release and the
     /// lease's rollback end it rather than leave the view parked.
     camera_free: bool,
-    /// Persistent MCP microphone transmission intent, kept separate from
-    /// pointer-held `mic_button_held` so Push-to-Talk toolbar refreshes do not
-    /// clobber it.
-    pub(super) voice_transmit: bool,
+    /// MCP microphone transmission intent bound to the lease that started it,
+    /// kept separate from pointer-held `mic_button_held` and human toggle
+    /// `mic_on`, and cleared immediately when the lease ends or is taken back.
+    pub(super) voice_transmit_lease: Option<String>,
     rx: Option<mpsc::Receiver<McpRequestEnvelope>>,
     server_handle: Option<McpServerHandle>,
     init_checked: bool,
@@ -375,12 +397,10 @@ pub struct McpBridge {
     pending_folder_creates: VecDeque<inv_tools::PendingFolderCreate>,
     pending_inv_moves: VecDeque<inv_tools::PendingInvMove>,
     pending_inv_renames: VecDeque<inv_tools::PendingInvRename>,
-    /// The last source sent per object (bytes, sha256): reported back
-    /// instead of the source, which may hold keys.
-    script_fingerprints: HashMap<Uuid, (usize, String)>,
     pending_script_reads: HashMap<Uuid, PendingScriptRead>,
     pending_script_compiles: HashMap<Uuid, PendingScriptCompile>,
     pending_notecard_creates: HashMap<Uuid, PendingNotecardCreate>,
+    pending_notecard_saves: HashMap<Uuid, PendingNotecardSave>,
     pending_notecard_drops: VecDeque<PendingNotecardDrop>,
     lsd_stores: HashMap<Uuid, LinksetDataStore>,
     mcp_poses: HashMap<Uuid, Arc<crate::ik_edit::poser::SubjectPose>>,
@@ -392,6 +412,8 @@ pub struct McpBridge {
     session_upload_spent: i32,
     /// The walk an MCP agent started (avatar_walk_to): its deadline and how it ended.
     mcp_walk: Option<McpWalk>,
+    /// The operation id of the most recent MCP teleport request awaiting completion.
+    active_teleport_op: Option<u64>,
     /// What the RLVa send boundary made of the command `mcp_send` sent.
     pub(crate) last_boundary: Option<crate::world::rlva::Boundary>,
     pub(crate) recording_boundary: bool,
@@ -435,6 +457,12 @@ impl McpBridge {
     #[inline]
     pub(super) fn is_active(&self) -> bool {
         self.server_handle.is_some() || self.rx.is_some() || self.events.is_some()
+    }
+
+    pub(super) fn voice_transmit_active(&self) -> bool {
+        self.voice_transmit_lease
+            .as_deref()
+            .is_some_and(|id| self.server_handle.as_ref().is_some_and(|h| h.leases.is_lease_active(id)))
     }
 
     #[inline]
@@ -506,7 +534,6 @@ impl McpBridge {
         self.known_radar_avatars.clear();
         self.last_voice_speaking.clear();
         if !region_only {
-            self.script_fingerprints.clear();
             self.lsd_stores.clear();
             self.mesh_textures_configured.clear();
         }
@@ -691,7 +718,11 @@ impl App {
                 );
             }
             NetEvent::TeleportStarted { flags } => {
-                self.mcp_bridge.push_event("teleport", "TeleportStarted", json!({ "flags": flags }));
+                self.mcp_bridge.push_event(
+                    "teleport",
+                    "TeleportStarted",
+                    json!({ "flags": flags, "op_id": self.mcp_bridge.active_teleport_op }),
+                );
             }
             NetEvent::TeleportProgress { message, flags } => {
                 self.mcp_bridge
@@ -705,17 +736,22 @@ impl App {
                     .and_then(|r| r.info.as_ref())
                     .map(|i| i.name.clone())
                     .unwrap_or_else(|| self.world.region_name());
-                self.mcp_bridge.push_event(
-                    "teleport",
-                    "AgentMovementComplete",
-                    json!({
-                        "handle": handle,
-                        "region_name": region_name,
-                        "position": [position.x, position.y, position.z],
-                    }),
-                );
+                let mut payload = json!({
+                    "handle": handle,
+                    "region_name": region_name,
+                    "position": [position.x, position.y, position.z],
+                });
+                // Attach op_id only when a real teleport is finishing so incidental
+                // region crossings never satisfy a pending teleport wait.
+                if self.world.teleporting
+                    && let Some(op_id) = self.mcp_bridge.active_teleport_op.take()
+                {
+                    payload["op_id"] = json!(op_id);
+                }
+                self.mcp_bridge.push_event("teleport", "AgentMovementComplete", payload);
             }
             NetEvent::TeleportFailed { reason, code, region } => {
+                let op_id = self.mcp_bridge.active_teleport_op.take();
                 self.mcp_bridge.push_event(
                     "teleport",
                     "TeleportFailed",
@@ -723,16 +759,19 @@ impl App {
                         "reason": reason,
                         "code": code,
                         "region": region,
+                        "op_id": op_id,
                     }),
                 );
             }
             NetEvent::TeleportAccessBlocked(blocked) => {
+                let op_id = self.mcp_bridge.active_teleport_op.take();
                 self.mcp_bridge.push_event(
                     "teleport",
                     "TeleportAccessBlocked",
                     json!({
                         "code": blocked.code,
                         "region_access": blocked.region_access,
+                        "op_id": op_id,
                     }),
                 );
             }
@@ -906,25 +945,17 @@ impl App {
                         }
                     }
                     let resp = match result {
-                        Ok(saved) => {
-                            let (source_bytes, source_sha256) = self
-                                .mcp_bridge
-                                .script_fingerprints
-                                .get(&pending.object_uuid)
-                                .cloned()
-                                .unwrap_or_default();
-                            Ok(ViewerResponse::Json(json!({
-                                "compiled": saved.compiled,
-                                "object_local_id": pending.local_id,
-                                "object_uuid": pending.object_uuid.to_string(),
-                                "script_item_id": pending.item_id.to_string(),
-                                "script_name": pending.script_name,
-                                "asset_id": saved.asset.to_string(),
-                                "source_bytes": source_bytes,
-                                "source_sha256": source_sha256,
-                                "errors": saved.errors,
-                            })))
-                        }
+                        Ok(saved) => Ok(ViewerResponse::Json(json!({
+                            "compiled": saved.compiled,
+                            "object_local_id": pending.local_id,
+                            "object_uuid": pending.object_uuid.to_string(),
+                            "script_item_id": pending.item_id.to_string(),
+                            "script_name": pending.script_name,
+                            "asset_id": saved.asset.to_string(),
+                            "source_bytes": pending.source_bytes,
+                            "source_sha256": pending.source_sha256,
+                            "errors": saved.errors,
+                        }))),
                         Err(err) => Ok(ViewerResponse::Json(json!({
                             "compiled": false,
                             "object_local_id": pending.local_id,
@@ -1001,6 +1032,43 @@ impl App {
                             let _ = pending
                                 .reply_tx
                                 .send(Err(McpError::Internal(format!("Failed to create notecard: {err}"))));
+                        }
+                    }
+                } else if let Some(pending) = self.mcp_bridge.pending_notecard_saves.remove(request) {
+                    match result {
+                        Ok(inv_item) => {
+                            let _ = pending.reply_tx.send(Ok(ViewerResponse::Json(json!({
+                                "ok": true,
+                                "created": false,
+                                "item_id": pending.item_id.to_string(),
+                                "name": pending.name.unwrap_or_else(|| inv_item.name.clone()),
+                                "bytes": pending.bytes,
+                            }))));
+                        }
+                        Err(err) => {
+                            let _ = pending
+                                .reply_tx
+                                .send(Err(McpError::Internal(format!("Failed to save notecard: {err}"))));
+                        }
+                    }
+                }
+            }
+            NetEvent::TaskNotecardSaved { request, result, .. } => {
+                if let Some(pending) = self.mcp_bridge.pending_notecard_saves.remove(request) {
+                    match result {
+                        Ok(_) => {
+                            let _ = pending.reply_tx.send(Ok(ViewerResponse::Json(json!({
+                                "ok": true,
+                                "created": false,
+                                "object_local_id": pending.object_local_id,
+                                "item_id": pending.item_id.to_string(),
+                                "bytes": pending.bytes,
+                            }))));
+                        }
+                        Err(err) => {
+                            let _ = pending
+                                .reply_tx
+                                .send(Err(McpError::Internal(format!("Failed to save task notecard: {err}"))));
                         }
                     }
                 }
@@ -1371,6 +1439,8 @@ impl App {
                         object_uuid: creation.object_uuid,
                         item_id,
                         script_name: creation.script_name,
+                        source_bytes: creation.source_bytes,
+                        source_sha256: creation.source_sha256,
                         running: creation.running,
                         started_at: now,
                         reply_tx: creation.reply_tx,
@@ -1483,48 +1553,71 @@ impl App {
                 let _ = expired.reply_tx.send(Err(McpError::Timeout(12000)));
             }
         }
+        let expired_notecard_save_reqs: Vec<Uuid> = self
+            .mcp_bridge
+            .pending_notecard_saves
+            .iter()
+            .filter(|(_, pending)| now.duration_since(pending.started_at) > Duration::from_secs(12))
+            .map(|(req, _)| *req)
+            .collect();
+        for req in expired_notecard_save_reqs {
+            if let Some(expired) = self.mcp_bridge.pending_notecard_saves.remove(&req) {
+                let _ = expired.reply_tx.send(Err(McpError::Timeout(12000)));
+            }
+        }
 
         // 4. Progress serialized COF mutation queue
         let cof_ready = self.world.outfit.is_done() && self.appearance_ui.pending.is_none() && !self.world.rlva_detach_in_flight(now);
 
-        if let Some(active) = &self.mcp_bridge.cof_queue.active
-            && (cof_ready || now.duration_since(active.started_at) > Duration::from_secs(5))
-        {
-            let completed = self.mcp_bridge.cof_queue.active.take().unwrap();
-            let worn = self.collect_worn_appearance();
-            let _ = completed.reply_tx.send(Ok(ViewerResponse::Json(json!({
-                "status": "settled",
-                "operation": format!("{:?}", completed.operation),
-                "message": self.appearance_ui.message,
-                "worn": worn,
-            }))));
+        if let Some(active) = &self.mcp_bridge.cof_queue.active {
+            if cof_ready {
+                let completed = self.mcp_bridge.cof_queue.active.take().unwrap();
+                let worn = self.collect_worn_appearance();
+                let _ = completed.reply_tx.send(Ok(ViewerResponse::Json(json!({
+                    "status": "settled",
+                    "operation": format!("{:?}", completed.operation),
+                    "message": self.appearance_ui.message,
+                    "worn": worn,
+                }))));
+            } else if now.duration_since(active.started_at) > Duration::from_secs(5) {
+                let expired = self.mcp_bridge.cof_queue.active.take().unwrap();
+                let _ = expired.reply_tx.send(Err(McpError::Timeout(5000)));
+            }
         }
 
-        if self.mcp_bridge.cof_queue.active.is_none()
-            && cof_ready
-            && let Some(next) = self.mcp_bridge.cof_queue.queue.pop_front()
-        {
-            match self.dispatch_cof_operation(&next.operation) {
-                Ok(immediate_done) => {
-                    if immediate_done || self.appearance_ui.pending.is_none() {
-                        let worn = self.collect_worn_appearance();
-                        let _ = next.reply_tx.send(Ok(ViewerResponse::Json(json!({
-                            "status": "settled",
-                            "message": self.appearance_ui.message,
-                            "worn": worn,
-                        }))));
-                    } else {
-                        self.mcp_bridge.cof_queue.active = Some(ActiveCofMutation {
-                            operation: next.operation,
-                            started_at: now,
-                            reply_tx: next.reply_tx,
-                        });
+        if self.mcp_bridge.cof_queue.active.is_none() && cof_ready {
+            while let Some(next) = self.mcp_bridge.cof_queue.queue.pop_front() {
+                if next.reply_tx.is_closed() {
+                    continue;
+                }
+                match self.dispatch_cof_operation(&next.operation) {
+                    Ok(immediate_done) => {
+                        if immediate_done || self.appearance_ui.pending.is_none() {
+                            let worn = self.collect_worn_appearance();
+                            let _ = next.reply_tx.send(Ok(ViewerResponse::Json(json!({
+                                "status": "settled",
+                                "message": self.appearance_ui.message,
+                                "worn": worn,
+                            }))));
+                        } else {
+                            self.mcp_bridge.cof_queue.active = Some(ActiveCofMutation {
+                                operation: next.operation,
+                                started_at: now,
+                                reply_tx: next.reply_tx,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let _ = next.reply_tx.send(Err(err));
                     }
                 }
-                Err(err) => {
-                    let _ = next.reply_tx.send(Err(err));
-                }
+                break;
             }
+        }
+
+        if self.mcp_bridge.voice_transmit_lease.is_some() && !self.mcp_bridge.voice_transmit_active() {
+            self.mcp_bridge.voice_transmit_lease = None;
+            self.voice.set_transmit(self.talking());
         }
 
         // 5. An MCP walk: its timeout, and how it ended
@@ -1880,10 +1973,12 @@ impl App {
         walk.outcome = Some(outcome);
         let pos = self.world.agent.position;
         let target = walk.target;
+        let op_id = walk.op_id;
         self.mcp_bridge.push_event(
             "nav",
             "WalkFinished",
             json!({
+                "op_id": op_id,
                 "outcome": outcome,
                 "position": [pos.x, pos.y, pos.z],
                 "target": [target.x, target.y, target.z],
@@ -1893,7 +1988,7 @@ impl App {
 
     fn handle_mcp_envelope(&mut self, envelope: McpRequestEnvelope, mut renderer: Option<&mut Renderer>) {
         let McpRequestEnvelope {
-            lease_id: _,
+            lease_id,
             request,
             reply_tx,
         } = envelope;
@@ -2174,6 +2269,7 @@ impl App {
                 allow_flying,
                 stop_distance,
                 timeout_ms,
+                op_id,
             } => {
                 if allow_flying {
                     self.world.agent.flying = true;
@@ -2195,6 +2291,7 @@ impl App {
                     crate::autopilot::AutoPilot::start(self.world.agent.position, target, false, now).with_stop_distance(stop_distance);
                 self.autopilot = Some(pilot);
                 self.mcp_bridge.mcp_walk = Some(McpWalk {
+                    op_id,
                     target,
                     stop_distance,
                     deadline: (timeout_ms > 0).then(|| now + Duration::from_millis(timeout_ms)),
@@ -2283,7 +2380,11 @@ impl App {
                     "status": "standing",
                 }))));
             }
-            ViewerRequest::NavTeleport { region_name, position } => {
+            ViewerRequest::NavTeleport {
+                region_name,
+                position,
+                op_id,
+            } => {
                 let dest = Vec3::from_array(position);
                 let current_name = self.world.region_name();
                 let target_region = region_name.unwrap_or_else(|| current_name.clone());
@@ -2307,6 +2408,7 @@ impl App {
                     let _ = reply_tx.send(Err(e));
                     return;
                 }
+                self.mcp_bridge.active_teleport_op = (op_id != 0).then_some(op_id);
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
                     "status": "teleport_initiated",
                     "note": "subscribe to the 'teleport' event source for AgentMovementComplete / TeleportFailed",
@@ -2323,106 +2425,16 @@ impl App {
                 modified_only,
                 limit,
             } => {
-                let defaults = crate::settings::registry::defaults();
-                let entries = crate::settings::registry::entries(&self.settings, &defaults);
-                let needle = search.to_ascii_lowercase();
-                let matched: Vec<Value> = entries
-                    .into_iter()
-                    .filter(|e| !modified_only || e.changed())
-                    .filter(|e| needle.is_empty() || e.key.to_ascii_lowercase().contains(&needle))
-                    .take(limit)
-                    .map(|e| {
-                        let modified = e.changed();
-                        let group = e.key.split('.').next().unwrap_or("general").to_string();
-                        json!({
-                            "key": e.key,
-                            "group": group,
-                            "kind": format!("{:?}", e.kind),
-                            "value": e.value,
-                            "default": e.default,
-                            "modified": modified,
-                            "locked": false,
-                        })
-                    })
-                    .collect();
-                let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
-                    "count": matched.len(),
-                    "settings": matched,
-                }))));
+                let resp = self.handle_mcp_settings_query(&search, modified_only, limit);
+                let _ = reply_tx.send(Ok(resp));
             }
             ViewerRequest::SettingGet { group: _, key } => {
-                let defaults = crate::settings::registry::defaults();
-                let entries = crate::settings::registry::entries(&self.settings, &defaults);
-                let found = entries.into_iter().find(|e| {
-                    e.key.eq_ignore_ascii_case(&key) || e.key.rsplit('.').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case(&key))
-                });
-                match found {
-                    Some(e) => {
-                        let modified = e.changed();
-                        let group = e.key.split('.').next().unwrap_or("general").to_string();
-                        let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
-                            "key": e.key,
-                            "group": group,
-                            "kind": format!("{:?}", e.kind),
-                            "value": e.value,
-                            "default": e.default,
-                            "modified": modified,
-                            "locked": false,
-                        }))));
-                    }
-                    None => {
-                        let _ = reply_tx.send(Err(McpError::InvalidParams(format!("Unknown viewer setting '{key}'"))));
-                    }
-                }
+                let resp = self.handle_mcp_setting_get(&key);
+                let _ = reply_tx.send(resp);
             }
             ViewerRequest::SettingSet { group: _, key, value } => {
-                let defaults = crate::settings::registry::defaults();
-                let previous = crate::settings::registry::entries(&self.settings, &defaults)
-                    .into_iter()
-                    .find(|e| {
-                        e.key.eq_ignore_ascii_case(&key) || e.key.rsplit('.').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case(&key))
-                    })
-                    .map(|e| (e.key, e.value));
-                let Some((canonical_key, prev_val)) = previous else {
-                    let _ = reply_tx.send(Err(McpError::InvalidParams(format!("Unknown viewer setting '{key}'"))));
-                    return;
-                };
-                let extra = self.mcp_bridge.effective_policy().settings_allow_csv();
-                if mcp_setting_protected(&canonical_key, &extra) {
-                    let _ = reply_tx.send(Err(McpError::PermissionDenied(format!(
-                        "Setting '{canonical_key}' is security-sensitive (login, updates, network, payments, RLVa, filters, \
-                         external programs) and cannot be changed via MCP unless listed in AURORA_MCP_SETTINGS_ALLOW"
-                    ))));
-                    return;
-                }
-                // the same RLVa locks as Preferences and the Debug Settings window
-                let locks = crate::settings::registry::Locks {
-                    camera_preset: self.world.rlva.camera_preset_locked(Uuid::nil()),
-                    camera_fov: false,
-                    sendim: self.world.rlva.has("sendim"),
-                    restricted: !self.world.rlva.restrictions().is_empty(),
-                };
-                if locks.locked(&canonical_key) {
-                    let _ = reply_tx.send(Err(McpError::PermissionDenied(format!(
-                        "Setting '{canonical_key}' is locked by an RLVa restriction"
-                    ))));
-                    return;
-                }
-                match crate::settings::registry::set(&mut self.settings, &canonical_key, value.clone()) {
-                    Ok(()) => {
-                        // applied and saved by the frame's settings pass, as a
-                        // change made in Preferences or Debug Settings
-                        self.folders.settings_changed = true;
-                        let _ = reply_tx.send(Ok(ViewerResponse::SettingMutated {
-                            key: canonical_key,
-                            previous_value: prev_val,
-                            current_value: value,
-                        }));
-                    }
-                    Err(err) => {
-                        let _ = reply_tx.send(Err(McpError::InvalidParams(format!("Failed to set '{canonical_key}': {err}"))));
-                    }
-                }
+                let resp = self.handle_mcp_setting_set(&key, value);
+                let _ = reply_tx.send(resp);
             }
             ViewerRequest::CameraControl { command } => {
                 let prev_action = RollbackAction::RestoreCamera {
@@ -3271,7 +3283,7 @@ impl App {
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::VoiceTransmit { transmitting } => {
-                let resp = self.handle_mcp_voice_transmit(transmitting);
+                let resp = self.handle_mcp_voice_transmit(transmitting, lease_id.as_deref());
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::Raycast {
@@ -3396,16 +3408,22 @@ impl App {
             } => {
                 self.start_mcp_landmark_create(name, folder_id, folder_path, timeout_ms, reply_tx);
             }
-            ViewerRequest::TeleportLandmark { item_id } => {
+            ViewerRequest::TeleportLandmark { item_id, op_id } => {
                 let resp = self.handle_mcp_teleport_landmark(item_id);
+                if resp.is_ok() {
+                    self.mcp_bridge.active_teleport_op = (op_id != 0).then_some(op_id);
+                }
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::SetHome => {
                 let resp = self.handle_mcp_set_home();
                 let _ = reply_tx.send(resp);
             }
-            ViewerRequest::TeleportHome => {
+            ViewerRequest::TeleportHome { op_id } => {
                 let resp = self.handle_mcp_teleport_home();
+                if resp.is_ok() {
+                    self.mcp_bridge.active_teleport_op = (op_id != 0).then_some(op_id);
+                }
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::PrimDuplicate {
@@ -3531,10 +3549,144 @@ impl App {
         }
     }
 
+    fn handle_mcp_settings_query(&self, search: &str, modified_only: bool, limit: usize) -> ViewerResponse {
+        let defaults = crate::settings::registry::defaults();
+        let entries = crate::settings::registry::entries(&self.settings, &defaults);
+        let needle = search.to_ascii_lowercase();
+        let matched: Vec<Value> = entries
+            .into_iter()
+            .filter(|e| !modified_only || e.changed())
+            .filter(|e| needle.is_empty() || e.key.to_ascii_lowercase().contains(&needle))
+            .take(limit)
+            .map(|e| {
+                let modified = e.changed();
+                let group = e.key.split('.').next().unwrap_or("general").to_string();
+                json!({
+                    "key": e.key,
+                    "group": group,
+                    "kind": format!("{:?}", e.kind),
+                    "value": e.value,
+                    "default": e.default,
+                    "modified": modified,
+                    "locked": false,
+                })
+            })
+            .collect();
+        ViewerResponse::Json(json!({
+            "count": matched.len(),
+            "settings": matched,
+        }))
+    }
+
+    fn handle_mcp_setting_get(&self, key: &str) -> Result<ViewerResponse, McpError> {
+        let defaults = crate::settings::registry::defaults();
+        let entries = crate::settings::registry::entries(&self.settings, &defaults);
+        let found = entries
+            .into_iter()
+            .find(|e| e.key.eq_ignore_ascii_case(key) || e.key.rsplit('.').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case(key)));
+        match found {
+            Some(e) => {
+                let modified = e.changed();
+                let group = e.key.split('.').next().unwrap_or("general").to_string();
+                Ok(ViewerResponse::Json(json!({
+                    "key": e.key,
+                    "group": group,
+                    "kind": format!("{:?}", e.kind),
+                    "value": e.value,
+                    "default": e.default,
+                    "modified": modified,
+                    "locked": false,
+                })))
+            }
+            None => Err(McpError::InvalidParams(format!("Unknown viewer setting '{key}'"))),
+        }
+    }
+
+    fn handle_mcp_setting_set(&mut self, key: &str, value: Value) -> Result<ViewerResponse, McpError> {
+        let defaults = crate::settings::registry::defaults();
+        let previous = crate::settings::registry::entries(&self.settings, &defaults)
+            .into_iter()
+            .find(|e| e.key.eq_ignore_ascii_case(key) || e.key.rsplit('.').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case(key)))
+            .map(|e| (e.key, e.value));
+        let Some((canonical_key, prev_val)) = previous else {
+            return Err(McpError::InvalidParams(format!("Unknown viewer setting '{key}'")));
+        };
+        let extra = self.mcp_bridge.effective_policy().settings_allow_csv();
+        if mcp_setting_protected(&canonical_key, &extra) {
+            return Err(McpError::PermissionDenied(format!(
+                "Setting '{canonical_key}' is security-sensitive (login, updates, network, payments, RLVa, filters, \
+                 external programs) and cannot be changed via MCP unless listed in AURORA_MCP_SETTINGS_ALLOW"
+            )));
+        }
+        // the same RLVa locks as Preferences and the Debug Settings window
+        let locks = crate::settings::registry::Locks {
+            camera_preset: self.world.rlva.camera_preset_locked(Uuid::nil()),
+            camera_fov: false,
+            sendim: self.world.rlva.has("sendim"),
+            restricted: !self.world.rlva.restrictions().is_empty(),
+        };
+        if locks.locked(&canonical_key) {
+            return Err(McpError::PermissionDenied(format!(
+                "Setting '{canonical_key}' is locked by an RLVa restriction"
+            )));
+        }
+        match crate::settings::registry::set(&mut self.settings, &canonical_key, value.clone()) {
+            Ok(()) => {
+                // applied and saved by the frame's settings pass, as a
+                // change made in Preferences or Debug Settings
+                self.folders.settings_changed = true;
+                Ok(ViewerResponse::SettingMutated {
+                    key: canonical_key,
+                    previous_value: prev_val,
+                    current_value: value,
+                })
+            }
+            Err(err) => Err(McpError::InvalidParams(format!("Failed to set '{canonical_key}': {err}"))),
+        }
+    }
+
     fn handle_legacy_viewer_call(&mut self, api: &str, operation: &str, arguments: &Value) -> Result<ViewerResponse, McpError> {
         let op = operation.to_ascii_lowercase();
         match (api, op.as_str()) {
-            (_, "get_agent_status" | "connection_status" | "getstatus" | "getposition") => {
+            ("LLAppViewer", "getstatus") => {
+                let pos = self.world.agent.position;
+                let region_name = if self.in_world() { self.world.region_name() } else { String::new() };
+                Ok(ViewerResponse::Json(json!({
+                    "connected": self.in_world(),
+                    "agent_id": self.world.agent_id.to_string(),
+                    "region_name": region_name,
+                    "position": [pos.x, pos.y, pos.z],
+                })))
+            }
+            ("LLAppViewer", "getversion") => Ok(ViewerResponse::Json(json!({
+                "name": "Aurora Viewer",
+                "version": env!("CARGO_PKG_VERSION"),
+            }))),
+            ("LLViewerControl", "get") => {
+                let key = arguments
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| McpError::InvalidParams("missing 'key'".into()))?;
+                self.handle_mcp_setting_get(key)
+            }
+            ("LLViewerControl", "list") => {
+                let search = arguments.get("search").and_then(Value::as_str).unwrap_or("");
+                let modified_only = arguments.get("modified_only").and_then(Value::as_bool).unwrap_or(false);
+                let limit = arguments.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 500) as usize;
+                Ok(self.handle_mcp_settings_query(search, modified_only, limit))
+            }
+            ("LLViewerControl", "set") => {
+                let key = arguments
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| McpError::InvalidParams("missing 'key'".into()))?;
+                let value = arguments
+                    .get("value")
+                    .cloned()
+                    .ok_or_else(|| McpError::InvalidParams("missing 'value'".into()))?;
+                self.handle_mcp_setting_set(key, value)
+            }
+            ("LLAgent", "getposition") => {
                 let pos = self.world.agent.position;
                 Ok(ViewerResponse::Json(json!({
                     "connected": self.in_world(),
@@ -3542,12 +3694,12 @@ impl App {
                     "position": [pos.x, pos.y, pos.z],
                 })))
             }
-            (_, "floater_list" | "list") => Ok(ViewerResponse::Json(json!({
+            ("LLFloaterReg", "list") => Ok(ViewerResponse::Json(json!({
                 "floaters": self.collect_floater_list(),
             }))),
-            (_, "floater_open" | "open") => {
-                let name = arguments.get("name").and_then(|v| v.as_str()).unwrap_or("inventory");
-                let open = arguments.get("open").and_then(|v| v.as_bool()).unwrap_or(true);
+            ("LLFloaterReg", "open") => {
+                let name = arguments.get("name").and_then(Value::as_str).unwrap_or("inventory");
+                let open = arguments.get("open").and_then(Value::as_bool).unwrap_or(true);
                 self.set_floater_open(name, open)
             }
             ("Aurora.Build", "set_animated_mesh" | "setanimatedmesh") => {
@@ -4821,22 +4973,6 @@ impl App {
         } else {
             "New Script".to_owned()
         };
-        let source_bytes = source_code.len();
-        let source_sha256 = {
-            use sha2::Digest;
-            sha2::Sha256::digest(source_code.as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        };
-        if !self.mcp_bridge.script_fingerprints.contains_key(&object_uuid)
-            && self.mcp_bridge.script_fingerprints.len() >= MAX_SCRIPT_FINGERPRINTS
-        {
-            self.mcp_bridge.script_fingerprints.clear();
-        }
-        self.mcp_bridge
-            .script_fingerprints
-            .insert(object_uuid, (source_bytes, source_sha256));
 
         let known_script_ids: HashSet<Uuid> = self
             .build
@@ -4852,13 +4988,14 @@ impl App {
             })
             .unwrap_or_default();
 
-        let resolved_item_id = if let Some(item) = existing {
+        let (resolved_item_id, source_bytes, source_sha256) = if let Some(item) = existing {
             let mask = crate::world::inventory::actions::task_agent_mask(&item, self.world.agent_id);
             if (mask & perm::MODIFY) == 0 && self.world.god_level == 0 {
                 let _ = reply_tx.send(Err(McpError::PermissionDenied(format!("script '{}' is no-modify", item.name))));
                 return;
             }
-            item.item_id
+            let (bytes, sha) = script_source_fingerprint(&source_code);
+            (item.item_id, bytes, sha)
         } else if let Some(id) = script_item_id {
             // An item named by id is never a reason to make a new script. Its
             // object's contents may simply not be fetched yet (straight after a
@@ -4877,8 +5014,10 @@ impl App {
                 ))));
                 return;
             }
-            id
+            let (bytes, sha) = script_source_fingerprint(&source_code);
+            (id, bytes, sha)
         } else {
+            let (source_bytes, source_sha256) = script_source_fingerprint(&source_code);
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i32);
             let wanted_name: String = if script_name.trim().is_empty() {
                 if is_lua { "New Luau Script" } else { "New Script" }.to_string()
@@ -4933,6 +5072,8 @@ impl App {
                     known_script_ids,
                     script_name,
                     source_code,
+                    source_bytes,
+                    source_sha256,
                     compile,
                     running,
                     experience,
@@ -4942,7 +5083,7 @@ impl App {
                 });
                 return;
             };
-            new_id
+            (new_id, source_bytes, source_sha256)
         };
 
         let request = Uuid::new_v4();
@@ -4957,6 +5098,8 @@ impl App {
                 object_uuid,
                 item_id: resolved_item_id,
                 script_name,
+                source_bytes,
+                source_sha256,
                 running,
                 started_at: Instant::now(),
                 reply_tx,
@@ -5186,6 +5329,11 @@ impl App {
                     self.settings.time_of_day = time_of_day;
                     restored += 1;
                 }
+                RollbackAction::StopVoiceTransmit => {
+                    self.mcp_bridge.voice_transmit_lease = None;
+                    self.voice.set_transmit(self.talking());
+                    restored += 1;
+                }
             }
         }
         restored
@@ -5264,6 +5412,8 @@ impl App {
             }
             Some(crate::ui::agent_control::AgentControlAction::TakeBack) => {
                 let previous_owner = view.active.as_ref().map(|a| a.owner.clone());
+                self.mcp_bridge.voice_transmit_lease = None;
+                self.voice.set_transmit(self.talking());
                 let rollbacks = leases.human_take_back();
                 self.mcp_apply_rollbacks(rollbacks);
                 events.publish(
@@ -6966,20 +7116,25 @@ impl App {
                     return;
                 }
                 let request = Uuid::new_v4();
+                let bytes = encoded.len();
+                self.mcp_bridge.pending_notecard_saves.insert(
+                    request,
+                    PendingNotecardSave {
+                        object_local_id: Some(lid),
+                        item_id: item_uuid,
+                        name: None,
+                        bytes,
+                        started_at: Instant::now(),
+                        reply_tx,
+                    },
+                );
                 self.send(NetCommand::SaveTaskNotecard {
                     request,
                     handle,
                     object: obj_uuid,
                     item: item_uuid,
-                    data: encoded.clone(),
+                    data: encoded,
                 });
-                let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
-                    "ok": true,
-                    "created": false,
-                    "object_local_id": lid,
-                    "item_id": item_uuid.to_string(),
-                    "bytes": encoded.len(),
-                }))));
                 return;
             }
 
@@ -7039,20 +7194,25 @@ impl App {
                 return;
             }
             let request = Uuid::new_v4();
+            let bytes = encoded.len();
+            self.mcp_bridge.pending_notecard_saves.insert(
+                request,
+                PendingNotecardSave {
+                    object_local_id: None,
+                    item_id: item_uuid,
+                    name,
+                    bytes,
+                    started_at: Instant::now(),
+                    reply_tx,
+                },
+            );
             self.send(NetCommand::SaveInventoryContent {
                 request,
                 item: item_uuid,
                 asset_type: 7, // LLAssetType::AT_NOTECARD
                 lua: false,
-                data: encoded.clone(),
+                data: encoded,
             });
-            let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
-                "ok": true,
-                "created": false,
-                "item_id": item_uuid.to_string(),
-                "name": name,
-                "bytes": encoded.len(),
-            }))));
             return;
         }
 
@@ -8273,18 +8433,17 @@ impl App {
         })))
     }
 
-    fn handle_mcp_voice_transmit(&mut self, transmitting: bool) -> Result<ViewerResponse, McpError> {
+    fn handle_mcp_voice_transmit(&mut self, transmitting: bool, lease_id: Option<&str>) -> Result<ViewerResponse, McpError> {
         if transmitting {
+            let Some(lid) = lease_id.filter(|s| !s.is_empty()) else {
+                return Err(McpError::NoActiveLease);
+            };
             if let Some(reason) = self.speak_denied() {
                 return Err(McpError::PermissionDenied(format!("Voice transmission is denied: {reason}")));
             }
-            self.mcp_bridge.voice_transmit = true;
-            if !self.settings.audio.mic_hold {
-                self.mic_on = true;
-            }
+            self.mcp_bridge.voice_transmit_lease = Some(lid.to_owned());
         } else {
-            self.mcp_bridge.voice_transmit = false;
-            self.mic_on = false;
+            self.mcp_bridge.voice_transmit_lease = None;
         }
         let active = self.talking();
         self.voice.set_transmit(active);
