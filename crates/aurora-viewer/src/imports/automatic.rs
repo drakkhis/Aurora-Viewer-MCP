@@ -13,6 +13,17 @@ pub(super) struct Confirmed {
     only: Option<Vec<Uuid>>,
 }
 
+impl Confirmed {
+    /// Whether the upload takes `entry`, once its folders are made: the rows
+    /// ticked meanwhile for another upload are not its own.
+    pub(super) fn takes(&self, entry: &Entry) -> bool {
+        self.choice.accepts(entry)
+            && entry.selected
+            && matches!(entry.status, Status::Ready)
+            && self.only.as_ref().is_none_or(|ids| ids.contains(&entry.id))
+    }
+}
+
 impl Imports {
     pub fn start_confirmed(
         &mut self,
@@ -20,17 +31,16 @@ impl Imports {
         inventory: &crate::ui::inventory::InventoryPreferences,
         permissions: &Preferences,
         prices: &Prices,
-    ) {
+    ) -> bool {
         if self.busy() || self.pending_files.is_some() {
-            return;
+            return false;
         }
         if !self.folder_plan_valid(world) {
             self.message = aurora_i18n::tr!("import-invalid-request").into();
-            return;
+            return false;
         }
         if self.folder_plan_ready(world) {
-            self.start(world, inventory, permissions, prices);
-            return;
+            return self.start(world, inventory, permissions, prices);
         }
         if self
             .entries
@@ -47,15 +57,15 @@ impl Imports {
             })
         {
             self.message = aurora_i18n::tr!("import-invalid-request").into();
-            return;
+            return false;
         }
         let Some(maximum) = self.total(prices) else {
             self.message = aurora_i18n::tr!("import-price-unavailable").into();
-            return;
+            return false;
         };
         if maximum > 0 && world.balance.is_none_or(|balance| balance < maximum) {
             self.message = aurora_i18n::tr!("import-insufficient-balance").into();
-            return;
+            return false;
         }
         let meshes = self
             .entries
@@ -79,7 +89,9 @@ impl Imports {
                 requested: HashSet::new(),
                 only: self.only.clone(),
             });
+            return true;
         }
+        false
     }
 
     /// The app submits returned read-only fee requests through the usual worker.

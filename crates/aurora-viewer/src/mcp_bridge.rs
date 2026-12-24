@@ -79,6 +79,7 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
 /// Entry in the serialized COF (Current Outfit Folder) mutation queue.
 pub struct QueuedCofMutation {
     pub operation: AppearanceOperation,
+    pub lease_id: Option<String>,
     pub reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
@@ -97,8 +98,17 @@ pub struct CofMutationQueue {
 }
 
 impl CofMutationQueue {
-    pub fn enqueue(&mut self, operation: AppearanceOperation, reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>) {
-        self.queue.push_back(QueuedCofMutation { operation, reply_tx });
+    pub fn enqueue(
+        &mut self,
+        operation: AppearanceOperation,
+        lease_id: Option<String>,
+        reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    ) {
+        self.queue.push_back(QueuedCofMutation {
+            operation,
+            lease_id,
+            reply_tx,
+        });
     }
 
     pub fn is_busy(&self) -> bool {
@@ -119,11 +129,72 @@ pub struct PendingRezTransaction {
     pub reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
+/// Pending `object_touch` release awaiting `hold_ms` expiry.
+struct PendingObjectRelease {
+    handle: aurora_net::RegionHandle,
+    local_id: u32,
+    face: i32,
+    uv: [f32; 2],
+    st: [f32; 2],
+    hold_ms: u64,
+    surface: aurora_net::TouchSurface,
+    release_at: Instant,
+    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+}
+
+/// Pending partial physics edit awaiting `GetObjectPhysicsData` confirmation.
+struct PendingPhysicsEdit {
+    handle: aurora_net::RegionHandle,
+    local_id: u32,
+    object_uuid: Uuid,
+    physics: Option<bool>,
+    temporary: Option<bool>,
+    phantom: Option<bool>,
+    shape_type: Option<u8>,
+    density: Option<f32>,
+    friction: Option<f32>,
+    restitution: Option<f32>,
+    gravity_multiplier: Option<f32>,
+    animated_mesh: Option<bool>,
+    started_at: Instant,
+    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+}
+
+const MAX_CONCURRENT_DEPTH_CAPTURES: usize = 2;
+static DEPTH_CAPTURE_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct DepthCaptureSlot;
+
+impl DepthCaptureSlot {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = DEPTH_CAPTURE_IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed);
+        while cur < MAX_CONCURRENT_DEPTH_CAPTURES {
+            match DEPTH_CAPTURE_IN_FLIGHT.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for DepthCaptureSlot {
+    fn drop(&mut self) {
+        DEPTH_CAPTURE_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Correlates asynchronous simulator object creation (`BuildCmd::Add`) back to the
 /// originating MCP `prim_rez_new` request.
 #[derive(Default)]
 pub struct BuildTransactionManager {
     pub pending_rez: VecDeque<PendingRezTransaction>,
+    pub claimed_local_ids: HashSet<u32>,
 }
 
 impl BuildTransactionManager {
@@ -150,6 +221,9 @@ impl BuildTransactionManager {
         object_uuid: Uuid,
         pos: [f32; 3],
     ) -> Option<(Option<String>, oneshot::Sender<Result<ViewerResponse, McpError>>)> {
+        if self.claimed_local_ids.contains(&local_id) {
+            return None;
+        }
         let idx = self.pending_rez.iter().position(|tx| {
             if tx.known_local_ids.contains(&local_id) {
                 return false;
@@ -162,6 +236,10 @@ impl BuildTransactionManager {
             xy_dist <= 0.5 && dz <= 2.5
         })?;
         let tx = self.pending_rez.remove(idx)?;
+        self.claimed_local_ids.insert(local_id);
+        if self.pending_rez.is_empty() {
+            self.claimed_local_ids.clear();
+        }
         let _ = object_uuid;
         Some((tx.name, tx.reply_tx))
     }
@@ -365,9 +443,10 @@ struct McpWalk {
 /// Main-thread state for the Model Context Protocol (MCP) bridge.
 #[derive(Default)]
 pub struct McpBridge {
-    /// The MCP camera holds the free camera (set_free_view): release and the
-    /// lease's rollback end it rather than leave the view parked.
-    camera_free: bool,
+    /// The MCP camera holds the free camera (`set_free_view`) with this slot id:
+    /// release and the lease's rollback end only this matching slot rather than
+    /// a newer user-owned or agent-owned free camera.
+    camera_free_slot: Option<u64>,
     /// MCP microphone transmission intent bound to the lease that started it,
     /// kept separate from pointer-held `mic_button_held` and human toggle
     /// `mic_on`, and cleared immediately when the lease ends or is taken back.
@@ -411,6 +490,9 @@ pub struct McpBridge {
     pending_inv_renames: VecDeque<inv_tools::PendingInvRename>,
     pending_script_reads: HashMap<Uuid, PendingScriptRead>,
     pending_script_compiles: HashMap<Uuid, PendingScriptCompile>,
+    claimed_script_ids: HashSet<Uuid>,
+    pending_object_releases: VecDeque<PendingObjectRelease>,
+    pending_physics_edits: VecDeque<PendingPhysicsEdit>,
     pending_notecard_creates: HashMap<Uuid, PendingNotecardCreate>,
     pending_notecard_saves: HashMap<Uuid, PendingNotecardSave>,
     pending_notecard_drops: VecDeque<PendingNotecardDrop>,
@@ -471,10 +553,12 @@ impl McpBridge {
         self.server_handle.is_some() || self.rx.is_some() || self.events.is_some()
     }
 
+    pub(super) fn is_lease_active(&self, id: &str) -> bool {
+        self.server_handle.as_ref().is_some_and(|h| h.leases.is_lease_active(id))
+    }
+
     pub(super) fn voice_transmit_active(&self) -> bool {
-        self.voice_transmit_lease
-            .as_deref()
-            .is_some_and(|id| self.server_handle.as_ref().is_some_and(|h| h.leases.is_lease_active(id)))
+        self.voice_transmit_lease.as_deref().is_some_and(|id| self.is_lease_active(id))
     }
 
     #[inline]
@@ -527,6 +611,8 @@ impl McpBridge {
             ViewerRequest::InventoryMove { .. } => Some(("inventory_move", self.pending_inv_moves.len())),
             ViewerRequest::InventoryRename { .. } => Some(("inventory_rename", self.pending_inv_renames.len())),
             ViewerRequest::PrimRezNew { .. } => Some(("prim_rez_new", self.build_tx_mgr.pending_rez.len())),
+            ViewerRequest::ObjectTouch { .. } => Some(("object_touch", self.pending_object_releases.len())),
+            ViewerRequest::PrimSetPhysicsProperties { .. } => Some(("prim_set_physics_properties", self.pending_physics_edits.len())),
             _ => None,
         };
         if let Some((name, len)) = queue
@@ -788,6 +874,7 @@ impl App {
                 );
             }
             NetEvent::MainRegionChanged { handle } => {
+                self.flush_mcp_object_releases();
                 self.mcp_bridge.clear_session_caches(true);
                 let region_name = self
                     .world
@@ -820,6 +907,7 @@ impl App {
                 self.mcp_bridge.push_event("region", "RegionRestartCancelled", json!({}));
             }
             NetEvent::Disconnected { reason, lost } => {
+                self.flush_mcp_object_releases();
                 self.mcp_bridge.clear_session_caches(false);
                 self.mcp_bridge.push_event(
                     "region",
@@ -831,6 +919,7 @@ impl App {
                 );
             }
             NetEvent::LoggedOut => {
+                self.flush_mcp_object_releases();
                 self.mcp_bridge.clear_session_caches(false);
                 self.mcp_bridge.push_event("region", "LoggedOut", json!({}));
             }
@@ -957,17 +1046,20 @@ impl App {
                         }
                     }
                     let resp = match result {
-                        Ok(saved) => Ok(ViewerResponse::Json(json!({
-                            "compiled": saved.compiled,
-                            "object_local_id": pending.local_id,
-                            "object_uuid": pending.object_uuid.to_string(),
-                            "script_item_id": pending.item_id.to_string(),
-                            "script_name": pending.script_name,
-                            "asset_id": saved.asset.to_string(),
-                            "source_bytes": pending.source_bytes,
-                            "source_sha256": pending.source_sha256,
-                            "errors": saved.errors,
-                        }))),
+                        Ok(saved) => {
+                            let asset_ids = crate::world::inventory::asset_ids::AssetIds::of(&self.world);
+                            Ok(ViewerResponse::Json(json!({
+                                "compiled": saved.compiled,
+                                "object_local_id": pending.local_id,
+                                "object_uuid": pending.object_uuid.to_string(),
+                                "script_item_id": pending.item_id.to_string(),
+                                "script_name": pending.script_name,
+                                "asset_id": asset_ids.id(saved.asset).to_string(),
+                                "source_bytes": pending.source_bytes,
+                                "source_sha256": pending.source_sha256,
+                                "errors": saved.errors,
+                            })))
+                        }
                         Err(err) => Ok(ViewerResponse::Json(json!({
                             "compiled": false,
                             "object_local_id": pending.local_id,
@@ -1063,6 +1155,8 @@ impl App {
                                 .send(Err(McpError::Internal(format!("Failed to save notecard: {err}"))));
                         }
                     }
+                } else {
+                    self.mcp_on_contents_notecard_saved(*request, result.as_ref().map(|it| it.id).map_err(Clone::clone));
                 }
             }
             NetEvent::TaskNotecardSaved { request, result, .. } => {
@@ -1252,6 +1346,9 @@ impl App {
                     break;
                 }
             }
+            if self.mcp_bridge.build_tx_mgr.pending_rez.is_empty() {
+                self.mcp_bridge.build_tx_mgr.claimed_local_ids.clear();
+            }
         }
 
         // 2. Progress pending task inventory script inspections
@@ -1435,10 +1532,20 @@ impl App {
                 .and_then(|inv| {
                     inv.items
                         .iter()
-                        .rfind(|it| (it.asset_type == 10 || it.inv_type == 10) && !creation.known_script_ids.contains(&it.item_id))
+                        .rfind(|it| {
+                            (it.asset_type == 10 || it.inv_type == 10)
+                                && !creation.known_script_ids.contains(&it.item_id)
+                                && !self.mcp_bridge.claimed_script_ids.contains(&it.item_id)
+                                && !self
+                                    .mcp_bridge
+                                    .pending_script_compiles
+                                    .values()
+                                    .any(|c| c.object_uuid == creation.object_uuid && c.item_id == it.item_id)
+                        })
                         .map(|it| it.item_id)
                 });
             if let Some(item_id) = new_item_id {
+                self.mcp_bridge.claimed_script_ids.insert(item_id);
                 let request = Uuid::new_v4();
                 let target = ScriptTarget {
                     object: creation.object_uuid,
@@ -1483,6 +1590,65 @@ impl App {
             }
         }
         self.mcp_bridge.pending_script_creations = remaining_creations;
+        if self.mcp_bridge.pending_script_creations.is_empty() && self.mcp_bridge.pending_script_compiles.is_empty() {
+            self.mcp_bridge.claimed_script_ids.clear();
+        }
+
+        // 2b'. Complete delayed object_touch releases once hold_ms has elapsed.
+        let mut remaining_releases = VecDeque::new();
+        while let Some(rel) = self.mcp_bridge.pending_object_releases.pop_front() {
+            if now >= rel.release_at {
+                let _ = self.mcp_send(NetCommand::ObjectRelease {
+                    handle: rel.handle,
+                    local_id: rel.local_id,
+                    surface: rel.surface,
+                });
+                let _ = rel.reply_tx.send(Ok(ViewerResponse::Json(json!({
+                    "ok": true,
+                    "local_id": rel.local_id,
+                    "face": rel.face,
+                    "uv": rel.uv,
+                    "st": rel.st,
+                    "hold_ms": rel.hold_ms,
+                }))));
+            } else {
+                remaining_releases.push_back(rel);
+            }
+        }
+        self.mcp_bridge.pending_object_releases = remaining_releases;
+
+        // 2b''. Progress partial physics edits awaiting GetObjectPhysicsData.
+        let mut remaining_physics = VecDeque::new();
+        while let Some(edit) = self.mcp_bridge.pending_physics_edits.pop_front() {
+            let need_materials =
+                edit.density.is_none() || edit.friction.is_none() || edit.restitution.is_none() || edit.gravity_multiplier.is_none();
+            let cached = self.build.physics.get(&edit.local_id).copied();
+            let materials_ok = !need_materials || self.build.physics_materials_known.contains(&edit.local_id);
+            if let Some(base) = cached
+                && materials_ok
+            {
+                let res = self.apply_mcp_physics_edit(
+                    edit.handle,
+                    edit.local_id,
+                    edit.physics,
+                    edit.temporary,
+                    edit.phantom,
+                    edit.shape_type,
+                    edit.density,
+                    edit.friction,
+                    edit.restitution,
+                    edit.gravity_multiplier,
+                    edit.animated_mesh,
+                    Some(base),
+                );
+                let _ = edit.reply_tx.send(res);
+            } else if now.duration_since(edit.started_at) > Duration::from_secs(5) {
+                let _ = edit.reply_tx.send(Err(McpError::Timeout(5000)));
+            } else {
+                remaining_physics.push_back(edit);
+            }
+        }
+        self.mcp_bridge.pending_physics_edits = remaining_physics;
 
         // 2c. Progress pending task notecard drops awaiting task inventory
         let mut remaining_notecard_drops = VecDeque::new();
@@ -1600,6 +1766,12 @@ impl App {
         if self.mcp_bridge.cof_queue.active.is_none() && cof_ready {
             while let Some(next) = self.mcp_bridge.cof_queue.queue.pop_front() {
                 if next.reply_tx.is_closed() {
+                    continue;
+                }
+                if let Some(lid) = next.lease_id.as_deref()
+                    && !self.mcp_bridge.is_lease_active(lid)
+                {
+                    let _ = next.reply_tx.send(Err(McpError::NoActiveLease));
                     continue;
                 }
                 match self.dispatch_cof_operation(&next.operation) {
@@ -2453,10 +2625,11 @@ impl App {
                 };
                 match command {
                     CameraCommand::FollowAvatar | CameraCommand::Release => {
-                        if std::mem::take(&mut self.mcp_bridge.camera_free) {
-                            self.camera.end_free(&self.settings.camera);
+                        if let Some(slot_id) = self.mcp_bridge.camera_free_slot.take() {
+                            self.camera.end_agent_free(slot_id, &self.settings.camera);
+                        } else if self.camera.free().is_none() {
+                            self.camera.handle_reset_view(&mut self.world.agent, &self.settings.camera);
                         }
-                        self.camera.handle_reset_view(&mut self.world.agent, &self.settings.camera);
                     }
                     CameraCommand::FocusObject {
                         object_id,
@@ -2474,17 +2647,17 @@ impl App {
                         let horiz = dist * pitch.cos();
                         let dz = dist * pitch.sin();
                         let eye = focus + Vec3::new(horiz * yaw.cos(), horiz * yaw.sin(), dz);
-                        self.camera.set_free_view(eye, focus, &mut self.world.agent, &self.settings.camera);
-                        self.mcp_bridge.camera_free = true;
+                        let slot_id = self.camera.set_free_view(eye, focus, &mut self.world.agent, &self.settings.camera);
+                        self.mcp_bridge.camera_free_slot = Some(slot_id);
                     }
                     CameraCommand::ManualTransform { position, focus, fov_deg } => {
-                        self.camera.set_free_view(
+                        let slot_id = self.camera.set_free_view(
                             Vec3::from_array(position),
                             Vec3::from_array(focus),
                             &mut self.world.agent,
                             &self.settings.camera,
                         );
-                        self.mcp_bridge.camera_free = true;
+                        self.mcp_bridge.camera_free_slot = Some(slot_id);
                         if let Some(fov) = fov_deg {
                             let rad = fov.clamp(10.0, 140.0).to_radians();
                             self.settings.camera.fov = rad;
@@ -2498,7 +2671,7 @@ impl App {
                     } => {
                         let current_dist = (self.camera.position - self.camera.target).length().max(0.5);
                         let new_dist = (current_dist + zoom_delta).max(0.5);
-                        if self.mcp_bridge.camera_free {
+                        if self.mcp_bridge.camera_free_slot.is_some() {
                             // orbit the shot itself, around what it looks at
                             let target = self.camera.target;
                             let off = self.camera.position - target;
@@ -2506,7 +2679,8 @@ impl App {
                             let pitch = (off.z / off.length().max(1e-4)).clamp(-1.0, 1.0).asin() + delta_pitch_deg.to_radians();
                             let pitch = pitch.clamp(-1.5, 1.5);
                             let eye = target + new_dist * Vec3::new(pitch.cos() * yaw.cos(), pitch.cos() * yaw.sin(), pitch.sin());
-                            self.camera.set_free_view(eye, target, &mut self.world.agent, &self.settings.camera);
+                            let slot_id = self.camera.set_free_view(eye, target, &mut self.world.agent, &self.settings.camera);
+                            self.mcp_bridge.camera_free_slot = Some(slot_id);
                         } else {
                             self.camera.demo_orbit(
                                 delta_yaw_deg.to_radians(),
@@ -2528,8 +2702,8 @@ impl App {
                         let horiz = dist * pitch.cos();
                         let dz = dist * pitch.sin();
                         let eye = focus + Vec3::new(horiz * yaw.cos(), horiz * yaw.sin(), dz);
-                        self.camera.set_free_view(eye, focus, &mut self.world.agent, &self.settings.camera);
-                        self.mcp_bridge.camera_free = true;
+                        let slot_id = self.camera.set_free_view(eye, focus, &mut self.world.agent, &self.settings.camera);
+                        self.mcp_bridge.camera_free_slot = Some(slot_id);
                     }
                 }
                 self.mcp_bridge.last_offscreen_render = None;
@@ -2663,8 +2837,7 @@ impl App {
                 max_dimensions,
             } => match buffer_type {
                 CaptureBufferType::DepthNormalized => {
-                    let frame = self.compute_normalized_depth_frame(max_dimensions.0, max_dimensions.1, renderer.as_deref());
-                    let _ = reply_tx.send(Ok(ViewerResponse::FrameCaptured(frame)));
+                    self.spawn_normalized_depth_frame(max_dimensions.0, max_dimensions.1, renderer.as_deref(), reply_tx);
                 }
                 CaptureBufferType::ColorRgb => {
                     // Only a real CPU-headless run has no renderer at all. A
@@ -2736,7 +2909,7 @@ impl App {
                 }))));
             }
             ViewerRequest::AppearanceMutate { operation } => {
-                self.mcp_bridge.cof_queue.enqueue(operation, reply_tx);
+                self.mcp_bridge.cof_queue.enqueue(operation, lease_id, reply_tx);
             }
             ViewerRequest::PrimRezNew {
                 position,
@@ -3059,8 +3232,7 @@ impl App {
                 st,
                 hold_ms,
             } => {
-                let resp = self.handle_mcp_object_touch(local_id, face, uv, st, hold_ms);
-                let _ = reply_tx.send(resp);
+                self.handle_mcp_object_touch(local_id, face, uv, st, hold_ms, reply_tx);
             }
             ViewerRequest::AvatarSit {
                 action,
@@ -3169,7 +3341,7 @@ impl App {
                 gravity_multiplier,
                 animated_mesh,
             } => {
-                let resp = self.handle_mcp_prim_set_physics_properties(
+                self.handle_mcp_prim_set_physics_properties(
                     local_id,
                     physics,
                     temporary,
@@ -3180,8 +3352,8 @@ impl App {
                     restitution,
                     gravity_multiplier,
                     animated_mesh,
+                    reply_tx,
                 );
-                let _ = reply_tx.send(resp);
             }
             ViewerRequest::PrimSetMetadata {
                 local_id,
@@ -3916,7 +4088,21 @@ impl App {
         })
     }
 
-    fn compute_normalized_depth_frame(&self, width: u32, height: u32, renderer: Option<&Renderer>) -> RawCapturedFrame {
+    fn spawn_normalized_depth_frame(
+        &self,
+        width: u32,
+        height: u32,
+        renderer: Option<&Renderer>,
+        reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    ) {
+        let Some(slot) = DepthCaptureSlot::try_acquire() else {
+            let _ = reply_tx.send(Err(McpError::RateLimited {
+                category: "viewport_capture".into(),
+                retry_after_ms: 250,
+                detail: format!("depth capture busy ({MAX_CONCURRENT_DEPTH_CAPTURES} in flight)"),
+            }));
+            return;
+        };
         let w = width.clamp(32, 1024);
         let h = height.clamp(32, 1024);
         let (win_w, win_h) = renderer.map_or((1280, 720), |r| r.size());
@@ -3924,8 +4110,11 @@ impl App {
         let view_proj = self.camera.proj(aspect) * self.camera.view();
         let inv_vp = view_proj.inverse();
         let cam_pos = self.camera.position;
+        let cam_target = self.camera.target;
         let near = self.camera.near.max(0.1);
         let far = self.settings.draw_distance.max(near + 1.0);
+        let ground_z = self.world.ground_height(cam_pos).unwrap_or(20.0);
+        let in_demo_mode = self.demo;
 
         let spheres: Vec<(Vec3, f32)> = self
             .world
@@ -3945,57 +4134,63 @@ impl App {
             })
             .collect();
 
-        let mut rgba = vec![255u8; (w * h * 4) as usize];
-        let ground_z = self.world.ground_height(cam_pos).unwrap_or(20.0);
-        for py in 0..h {
-            let ndc_y = 1.0 - 2.0 * ((py as f32 + 0.5) / h as f32);
-            for px in 0..w {
-                let ndc_x = 2.0 * ((px as f32 + 0.5) / w as f32) - 1.0;
-                let far_clip = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
-                let far_world = far_clip.truncate() / far_clip.w.max(1e-6);
-                let ray_dir = (far_world - cam_pos).normalize_or_zero();
+        let spawned = std::thread::Builder::new().name("mcp-depth-capture".into()).spawn(move || {
+            let _slot = slot;
+            let mut rgba = vec![255u8; (w * h * 4) as usize];
+            for py in 0..h {
+                let ndc_y = 1.0 - 2.0 * ((py as f32 + 0.5) / h as f32);
+                for px in 0..w {
+                    let ndc_x = 2.0 * ((px as f32 + 0.5) / w as f32) - 1.0;
+                    let far_clip = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+                    let far_world = far_clip.truncate() / far_clip.w.max(1e-6);
+                    let ray_dir = (far_world - cam_pos).normalize_or_zero();
 
-                let mut best_t = far;
-                for &(center, radius) in &spheres {
-                    let oc = cam_pos - center;
-                    let b = oc.dot(ray_dir);
-                    let c = oc.dot(oc) - radius * radius;
-                    let disc = b * b - c;
-                    if disc >= 0.0 {
-                        let t = -b - disc.sqrt();
-                        if t >= near && t < best_t {
-                            best_t = t;
+                    let mut best_t = far;
+                    for &(center, radius) in &spheres {
+                        let oc = cam_pos - center;
+                        let b = oc.dot(ray_dir);
+                        let c = oc.dot(oc) - radius * radius;
+                        let disc = b * b - c;
+                        if disc >= 0.0 {
+                            let t = -b - disc.sqrt();
+                            if t >= near && t < best_t {
+                                best_t = t;
+                            }
                         }
                     }
-                }
 
-                if ray_dir.z.abs() > 1e-4 {
-                    let t_ground = (ground_z - cam_pos.z) / ray_dir.z;
-                    if t_ground >= near && t_ground < best_t {
-                        best_t = t_ground;
+                    if ray_dir.z.abs() > 1e-4 {
+                        let t_ground = (ground_z - cam_pos.z) / ray_dir.z;
+                        if t_ground >= near && t_ground < best_t {
+                            best_t = t_ground;
+                        }
                     }
+
+                    let norm = ((best_t - near) / (far - near)).clamp(0.0, 1.0);
+                    let val = ((1.0 - norm) * 255.0).round() as u8;
+                    let idx = ((py * w + px) * 4) as usize;
+                    rgba[idx] = val;
+                    rgba[idx + 1] = val;
+                    rgba[idx + 2] = val;
+                    rgba[idx + 3] = 255;
                 }
-
-                let norm = ((best_t - near) / (far - near)).clamp(0.0, 1.0);
-                let val = ((1.0 - norm) * 255.0).round() as u8;
-                let idx = ((py * w + px) * 4) as usize;
-                rgba[idx] = val;
-                rgba[idx + 1] = val;
-                rgba[idx + 2] = val;
-                rgba[idx + 3] = 255;
             }
-        }
 
-        RawCapturedFrame {
-            width: w,
-            height: h,
-            buffer_type: CaptureBufferType::DepthNormalized,
-            rgba_bytes: rgba,
-            near_clip: near,
-            far_clip: far,
-            camera_position: [cam_pos.x, cam_pos.y, cam_pos.z],
-            camera_focus: [self.camera.target.x, self.camera.target.y, self.camera.target.z],
-            in_demo_mode: self.demo,
+            let frame = RawCapturedFrame {
+                width: w,
+                height: h,
+                buffer_type: CaptureBufferType::DepthNormalized,
+                rgba_bytes: rgba,
+                near_clip: near,
+                far_clip: far,
+                camera_position: [cam_pos.x, cam_pos.y, cam_pos.z],
+                camera_focus: [cam_target.x, cam_target.y, cam_target.z],
+                in_demo_mode,
+            };
+            let _ = reply_tx.send(Ok(ViewerResponse::FrameCaptured(frame)));
+        });
+        if let Err(err) = spawned {
+            log::warn!("failed to spawn mcp-depth-capture thread: {err}");
         }
     }
 
@@ -4350,10 +4545,16 @@ impl App {
             }
         }
 
+        let my_local_id = self
+            .world
+            .objects
+            .index_of_uuid(&self.world.agent_id)
+            .and_then(|i| self.world.objects.get(i))
+            .map(|o| o.key.local_id);
         let mut attachments = Vec::new();
         for (_, obj) in self.world.objects.iter() {
             let pt = obj.attachment_point();
-            if pt != 0 && obj.parent_id != 0 {
+            if pt != 0 && my_local_id.is_some_and(|me| obj.parent_id == me) {
                 let point_name = self
                     .world
                     .avatar_lib
@@ -5069,7 +5270,16 @@ impl App {
                 .and_then(|inv| {
                     inv.items
                         .iter()
-                        .rfind(|it| (it.asset_type == 10 || it.inv_type == 10) && !known_script_ids.contains(&it.item_id))
+                        .rfind(|it| {
+                            (it.asset_type == 10 || it.inv_type == 10)
+                                && !known_script_ids.contains(&it.item_id)
+                                && !self.mcp_bridge.claimed_script_ids.contains(&it.item_id)
+                                && !self
+                                    .mcp_bridge
+                                    .pending_script_compiles
+                                    .values()
+                                    .any(|c| c.object_uuid == object_uuid && c.item_id == it.item_id)
+                        })
                         .map(|it| it.item_id)
                 });
             let Some(new_id) = immediate_new else {
@@ -5091,6 +5301,7 @@ impl App {
                 });
                 return;
             };
+            self.mcp_bridge.claimed_script_ids.insert(new_id);
             (new_id, source_bytes, source_sha256)
         };
 
@@ -5307,11 +5518,11 @@ impl App {
                     focus,
                     fov,
                 } => {
-                    if std::mem::take(&mut self.mcp_bridge.camera_free) {
-                        // the shot ends: the view goes back to the avatar (or the
-                        // script's camera), not to a parked copy of it
-                        self.camera.end_free(&self.settings.camera);
-                    } else {
+                    if let Some(slot_id) = self.mcp_bridge.camera_free_slot.take() {
+                        // Release only the matching agent-owned slot; restores a
+                        // saved user-owned free camera if one was active before.
+                        self.camera.end_agent_free(slot_id, &self.settings.camera);
+                    } else if self.camera.free().is_none() {
                         self.camera.set_view(
                             Vec3::from_array(position),
                             Vec3::from_array(focus),
@@ -5959,9 +6170,17 @@ impl App {
                         self.mcp_bridge.session_upload_spent
                     )));
                 }
+                if !self
+                    .imports
+                    .start_confirmed(&self.world, &self.settings.inventory, &self.settings.imports, &prices)
+                {
+                    return Err(McpError::Internal(if self.imports.message.is_empty() {
+                        "importer did not start upload".into()
+                    } else {
+                        self.imports.message.clone()
+                    }));
+                }
                 self.mcp_bridge.session_upload_spent = next;
-                self.imports
-                    .start_confirmed(&self.world, &self.settings.inventory, &self.settings.imports, &prices);
             }
             "clear" | "remove" => {
                 if self.imports.busy() {
@@ -6741,19 +6960,34 @@ impl App {
     }
 
     fn handle_mcp_ui_select(&mut self, path: &str, value: Value) -> Result<ViewerResponse, McpError> {
-        if (path.contains("local_mesh") || path.contains("import"))
+        let selected = if (path.contains("local_mesh") || path.contains("import"))
             && let Some(choice_str) = value.as_str()
         {
-            self.handle_mcp_asset_upload("status", Vec::new(), Some(choice_str), None, None, None, None, Vec::new())?;
+            let normalized = choice_str.trim().to_ascii_lowercase();
+            let choice = match normalized.as_str() {
+                "mesh" => crate::imports::Choice::Mesh,
+                "texture" => crate::imports::Choice::Texture,
+                "sound" => crate::imports::Choice::Sound,
+                "animation" => crate::imports::Choice::Animation,
+                "material" => crate::imports::Choice::Material,
+                "local" => crate::imports::Choice::Local,
+                other => {
+                    return Err(McpError::InvalidParams(format!(
+                        "Unknown importer kind '{other}'. Use mesh, texture, sound, animation, material, or local."
+                    )));
+                }
+            };
+            self.imports.select_type(choice);
+            normalized
         } else {
             return Err(McpError::NotImplemented(format!(
                 "ui_select only picks the importer's kind (path containing 'import', value e.g. \"mesh\"), not '{path}'"
             )));
-        }
+        };
         Ok(ViewerResponse::Json(json!({
             "ok": true,
             "path": path,
-            "selected": value,
+            "selected": selected,
         })))
     }
 
@@ -6873,6 +7107,17 @@ impl App {
 
     // ---- Phase 6: Suite 3 — In-World Object Interaction, Notecards & Particles ----
 
+    pub(super) fn flush_mcp_object_releases(&mut self) {
+        while let Some(rel) = self.mcp_bridge.pending_object_releases.pop_front() {
+            let _ = self.mcp_send(NetCommand::ObjectRelease {
+                handle: rel.handle,
+                local_id: rel.local_id,
+                surface: rel.surface,
+            });
+            let _ = rel.reply_tx.send(Err(McpError::NotInWorld));
+        }
+    }
+
     fn handle_mcp_object_touch(
         &mut self,
         local_id: u32,
@@ -6880,11 +7125,19 @@ impl App {
         uv: [f32; 2],
         st: [f32; 2],
         hold_ms: u64,
-    ) -> Result<ViewerResponse, McpError> {
+        reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    ) {
         let Some(handle) = self.world.main_region else {
-            return Err(McpError::NotInWorld);
+            let _ = reply_tx.send(Err(McpError::NotInWorld));
+            return;
         };
-        let (idx, _) = self.resolve_prim_by_local_id(local_id)?;
+        let (idx, _) = match self.resolve_prim_by_local_id(local_id) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = reply_tx.send(Err(e));
+                return;
+            }
+        };
         let obj = self.world.objects.get(idx).unwrap();
         let pos = obj.position;
         let surface = aurora_net::TouchSurface {
@@ -6895,21 +7148,41 @@ impl App {
             normal: Vec3::Z,
             binormal: Vec3::Y,
         };
-        self.mcp_send(NetCommand::ObjectGrab {
+        if let Err(e) = self.mcp_send(NetCommand::ObjectGrab {
             handle,
             local_id,
             offset: Vec3::ZERO,
             surface,
-        })?;
-        self.mcp_send(NetCommand::ObjectRelease { handle, local_id, surface })?;
-        Ok(ViewerResponse::Json(json!({
-            "ok": true,
-            "local_id": local_id,
-            "face": face,
-            "uv": uv,
-            "st": st,
-            "hold_ms": hold_ms,
-        })))
+        }) {
+            let _ = reply_tx.send(Err(e));
+            return;
+        }
+        if hold_ms == 0 {
+            if let Err(e) = self.mcp_send(NetCommand::ObjectRelease { handle, local_id, surface }) {
+                let _ = reply_tx.send(Err(e));
+                return;
+            }
+            let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
+                "ok": true,
+                "local_id": local_id,
+                "face": face,
+                "uv": uv,
+                "st": st,
+                "hold_ms": hold_ms,
+            }))));
+        } else {
+            self.mcp_bridge.pending_object_releases.push_back(PendingObjectRelease {
+                handle,
+                local_id,
+                face,
+                uv,
+                st,
+                hold_ms,
+                surface,
+                release_at: Instant::now() + Duration::from_millis(hold_ms),
+                reply_tx,
+            });
+        }
     }
 
     fn handle_mcp_avatar_sit(
@@ -7509,10 +7782,112 @@ impl App {
         restitution: Option<f32>,
         gravity_multiplier: Option<f32>,
         animated_mesh: Option<bool>,
-    ) -> Result<ViewerResponse, McpError> {
+        reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    ) {
         let Some(handle) = self.world.main_region else {
-            return Err(McpError::NotInWorld);
+            let _ = reply_tx.send(Err(McpError::NotInWorld));
+            return;
         };
+        let (_idx, object_uuid) = match self.resolve_prim_by_local_id(local_id) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = reply_tx.send(Err(e));
+                return;
+            }
+        };
+        let shape_type_u8 = match shape_type {
+            Some(st) => match st.trim().to_ascii_lowercase().as_str() {
+                "prim" => Some(0),
+                "none" => Some(1),
+                "convex_hull" | "convexhull" | "hull" => Some(2),
+                other => {
+                    let _ = reply_tx.send(Err(McpError::InvalidParams(format!(
+                        "Unknown physics shape_type '{other}'. Use prim, none, or convex_hull."
+                    ))));
+                    return;
+                }
+            },
+            None => None,
+        };
+        let has_physics_params =
+            shape_type_u8.is_some() || density.is_some() || friction.is_some() || restitution.is_some() || gravity_multiplier.is_some();
+        if has_physics_params {
+            let all_five =
+                shape_type_u8.is_some() && density.is_some() && friction.is_some() && restitution.is_some() && gravity_multiplier.is_some();
+            let all_materials = density.is_some() && friction.is_some() && restitution.is_some() && gravity_multiplier.is_some();
+            let cached = self.build.physics.get(&local_id).copied();
+            let materials_ok = all_materials || self.build.physics_materials_known.contains(&local_id);
+            if !all_five && !(cached.is_some() && materials_ok) {
+                self.build.request_physics_data(handle, object_uuid);
+                self.flush_build();
+                self.mcp_bridge.pending_physics_edits.push_back(PendingPhysicsEdit {
+                    handle,
+                    local_id,
+                    object_uuid,
+                    physics,
+                    temporary,
+                    phantom,
+                    shape_type: shape_type_u8,
+                    density,
+                    friction,
+                    restitution,
+                    gravity_multiplier,
+                    animated_mesh,
+                    started_at: Instant::now(),
+                    reply_tx,
+                });
+                return;
+            }
+            let res = self.apply_mcp_physics_edit(
+                handle,
+                local_id,
+                physics,
+                temporary,
+                phantom,
+                shape_type_u8,
+                density,
+                friction,
+                restitution,
+                gravity_multiplier,
+                animated_mesh,
+                cached,
+            );
+            let _ = reply_tx.send(res);
+            return;
+        }
+        let res = self.apply_mcp_physics_edit(
+            handle,
+            local_id,
+            physics,
+            temporary,
+            phantom,
+            None,
+            None,
+            None,
+            None,
+            None,
+            animated_mesh,
+            None,
+        );
+        let _ = reply_tx.send(res);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_mcp_physics_edit(
+        &mut self,
+        handle: aurora_net::RegionHandle,
+        local_id: u32,
+        physics: Option<bool>,
+        temporary: Option<bool>,
+        phantom: Option<bool>,
+        shape_type: Option<u8>,
+        density: Option<f32>,
+        friction: Option<f32>,
+        restitution: Option<f32>,
+        gravity_multiplier: Option<f32>,
+        animated_mesh: Option<bool>,
+        baseline: Option<aurora_net::build::PhysicsParams>,
+    ) -> Result<ViewerResponse, McpError> {
         let (idx, _uuid) = self.resolve_prim_by_local_id(local_id)?;
         let obj = self
             .world
@@ -7561,24 +7936,19 @@ impl App {
             obj_mut.update_flags = updated_flags;
         }
 
-        let shape_type_u8 = if let Some(st) = shape_type {
-            match st.to_ascii_lowercase().as_str() {
-                "none" => 1,
-                "convex_hull" | "convexhull" | "hull" => 2,
-                _ => 0, // Prim
-            }
-        } else {
-            0
-        };
-
-        if has_physics_params {
+        let final_shape_u8 = if has_physics_params {
+            let base = baseline.unwrap_or_default();
             let params = aurora_net::build::PhysicsParams {
-                shape_type: shape_type_u8,
-                density: density.unwrap_or(1000.0),
-                friction: friction.unwrap_or(0.6),
-                restitution: restitution.unwrap_or(0.0),
-                gravity_multiplier: gravity_multiplier.unwrap_or(1.0),
+                shape_type: shape_type.unwrap_or(base.shape_type),
+                density: density.unwrap_or(base.density),
+                friction: friction.unwrap_or(base.friction),
+                restitution: restitution.unwrap_or(base.restitution),
+                gravity_multiplier: gravity_multiplier.unwrap_or(base.gravity_multiplier),
             };
+            self.build.physics.insert(local_id, params);
+            if density.is_some() && friction.is_some() && restitution.is_some() && gravity_multiplier.is_some() {
+                self.build.physics_materials_known.insert(local_id);
+            }
             self.send(NetCommand::Build(BuildCmd::SetPhysicsParams {
                 handle,
                 local_id,
@@ -7587,6 +7957,7 @@ impl App {
                 phantom: phan_flag,
                 params,
             }));
+            params.shape_type
         } else {
             self.send(NetCommand::Build(BuildCmd::SetFlags {
                 handle,
@@ -7595,9 +7966,15 @@ impl App {
                 temporary: temp_flag,
                 phantom: phan_flag,
             }));
-        }
+            baseline.map_or(0, |b| b.shape_type)
+        };
 
         let animated_flag = self.world.objects.get(idx).is_some_and(object_is_animated_mesh);
+        let shape_label = match final_shape_u8 {
+            2 => "convex_hull",
+            1 => "none",
+            _ => "prim",
+        };
 
         Ok(ViewerResponse::Json(json!({
             "ok": true,
@@ -7605,7 +7982,7 @@ impl App {
             "physics": phys_flag,
             "temporary": temp_flag,
             "phantom": phan_flag,
-            "shape_type": shape_type.unwrap_or(if shape_type_u8 == 2 { "convex_hull" } else if shape_type_u8 == 1 { "none" } else { "prim" }),
+            "shape_type": shape_label,
             "animated_mesh": animated_flag,
         })))
     }
@@ -8415,15 +8792,26 @@ impl App {
         })))
     }
 
+    pub(super) fn clear_mcp_camera_free_slot(&mut self) {
+        self.mcp_bridge.camera_free_slot = None;
+    }
+
     fn handle_mcp_voice_set_user_volume(&mut self, avatar_uuid_str: &str, volume: f32) -> Result<ViewerResponse, McpError> {
         let id = Uuid::parse_str(avatar_uuid_str.trim()).map_err(|e| McpError::InvalidParams(format!("invalid avatar UUID: {e}")))?;
+        let clamped = volume.clamp(0.0, 1.0);
 
-        self.voice.set_user_volume(id, volume);
+        self.world.calls.set_volume(id, clamped);
+        self.volumes_save_at = Some(Instant::now() + std::time::Duration::from_millis(500));
+        let p2p_peer = self.world.calls.active.as_ref().and_then(|c| match c.kind {
+            crate::world::calls::CallKind::P2p { other } => Some(other),
+            _ => None,
+        });
+        self.voice.apply_volumes(&self.world.calls.volumes, p2p_peer);
 
         Ok(ViewerResponse::Json(json!({
             "ok": true,
             "avatar_uuid": id.to_string(),
-            "volume": volume,
+            "volume": clamped,
             "status": "volume_updated",
         })))
     }
@@ -8776,6 +9164,7 @@ mod tests {
                 attach_point: None,
                 replace_existing: false,
             },
+            None,
             tx1,
         );
         q.enqueue(
@@ -8783,6 +9172,7 @@ mod tests {
                 folder_id: Uuid::new_v4(),
                 append: false,
             },
+            None,
             tx2,
         );
         assert_eq!(q.pending_len(), 2);
@@ -9289,5 +9679,26 @@ mod tests {
             });
         }
         assert!(matches!(bridge.check_queue_capacity_for(&req), Err(McpError::RateLimited { .. })));
+    }
+
+    #[test]
+    fn build_tx_mgr_claims_distinct_local_ids_for_overlapping_rez() {
+        let mut mgr = super::BuildTransactionManager::default();
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+        mgr.register_rez([10.0, 20.0, 25.0], Some("A".into()), HashSet::new(), tx1);
+        mgr.register_rez([10.0, 20.0, 25.0], Some("B".into()), HashSet::new(), tx2);
+
+        let first = mgr.try_match_candidate(101, Uuid::new_v4(), [10.0, 20.0, 25.0]);
+        assert!(first.is_some());
+        assert_eq!(first.unwrap().0.as_deref(), Some("A"));
+
+        // Same local_id must NOT satisfy the second overlapping rez request.
+        assert!(mgr.try_match_candidate(101, Uuid::new_v4(), [10.0, 20.0, 25.0]).is_none());
+
+        let second = mgr.try_match_candidate(102, Uuid::new_v4(), [10.0, 20.0, 25.0]);
+        assert!(second.is_some());
+        assert_eq!(second.unwrap().0.as_deref(), Some("B"));
+        assert!(mgr.claimed_local_ids.is_empty(), "claims clear once pending_rez drains");
     }
 }

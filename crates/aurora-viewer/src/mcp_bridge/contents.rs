@@ -142,15 +142,16 @@ enum Stage {
     Fetch { op: ContentsOp, asked: bool },
     /// Waiting for a listing that shows the change.
     Verify { check: Check, summary: Value, last_list: Instant },
-    /// A notecard made in agent inventory first; waiting for its item, then
-    /// it is dropped in (after the old one is removed, with `replace`).
+    /// A notecard made in agent inventory first; correlated strictly by
+    /// `request_id` via `NetEvent::InventoryContentSaved`, then dropped into
+    /// the object (after the old one is removed, with `replace`).
     NotecardMade {
+        request_id: Uuid,
         name: String,
-        parent: Uuid,
-        before_inventory: HashSet<Uuid>,
         bytes: usize,
         replace: bool,
-        last_checked_gen: Option<u64>,
+        created_item: Option<Uuid>,
+        create_error: Option<String>,
     },
     /// The old item of that name is being removed before the new one goes in.
     RemoveThenAdd {
@@ -300,6 +301,28 @@ impl App {
                 return;
             }
         }
+    }
+
+    /// Correlates a `NetEvent::InventoryContentSaved` reply for a task notecard
+    /// creation directly by its request id (never by scanning inventory by name).
+    pub(crate) fn mcp_on_contents_notecard_saved(&mut self, request_id: Uuid, result: Result<Uuid, String>) -> bool {
+        for p in &mut self.mcp_bridge.pending_contents {
+            if let Stage::NotecardMade {
+                request_id: rid,
+                created_item,
+                create_error,
+                ..
+            } = &mut p.stage
+                && *rid == request_id
+            {
+                match result {
+                    Ok(item_id) => *created_item = Some(item_id),
+                    Err(err) => *create_error = Some(err),
+                }
+                return true;
+            }
+        }
+        false
     }
 
     /// Every frame: move each contents request on.
@@ -455,35 +478,17 @@ impl App {
                 }))))
             }
             Stage::NotecardMade {
+                request_id: _,
                 name,
-                parent,
-                before_inventory,
                 bytes,
                 replace,
-                last_checked_gen,
+                created_item,
+                create_error,
             } => {
-                let inv = &self.world.inventory;
-                if *last_checked_gen == Some(inv.generation) {
-                    return None;
+                if let Some(err) = create_error.take() {
+                    return Some(Err(McpError::Internal(format!("Failed to create notecard: {err}"))));
                 }
-                *last_checked_gen = Some(inv.generation);
-                let matches = |it: &&aurora_net::inventory::InvItem| {
-                    it.asset_type == 7 && &it.name == name && !before_inventory.contains(&it.id) && !it.asset_id.is_nil()
-                };
-                let made = if let Some(folder) = inv
-                    .folders
-                    .get(parent)
-                    .filter(|f| f.state == crate::world::inventory::FetchState::Fetched)
-                {
-                    folder
-                        .items
-                        .iter()
-                        .filter_map(|id| inv.items.get(id))
-                        .find(matches)
-                        .map(|it| it.id)?
-                } else {
-                    inv.items.values().find(matches).map(|it| it.id)?
-                };
+                let made = (*created_item)?;
                 let (name, bytes, replace) = (name.clone(), *bytes, *replace);
                 let items = self.listing(p.object_uuid).map(<[TaskItem]>::to_vec).unwrap_or_default();
                 let note = json!({ "name": name, "bytes": bytes, "inventory_copy": made.to_string() });
@@ -558,13 +563,14 @@ impl App {
                 if it.owner_id != self.world.agent_id {
                     return Some(Err(McpError::PermissionDenied(format!("'{}' is not yours", it.name))));
                 }
-                if (it.owner_mask & perm::MODIFY) == 0 {
+                if !crate::world::inventory::actions::can_set_task_next_owner(&it, self.world.agent_id) {
                     // Second Life's rule (the Legacy Viewer greys the boxes out too)
+                    let owner_mask = crate::world::inventory::actions::task_agent_mask(&it, self.world.agent_id);
                     return Some(Err(McpError::PermissionDenied(format!(
                         "'{}' is no-modify for you (owner: copy {}, transfer {}), and Second Life only lets you set next-owner permissions on what you can modify. Set them on the original before it is copied (object_set_permissions on the object, or task_item_permissions where you can modify it).",
                         it.name,
-                        (it.owner_mask & perm::COPY) != 0,
-                        (it.owner_mask & perm::TRANSFER) != 0
+                        (owner_mask & perm::COPY) != 0,
+                        (owner_mask & perm::TRANSFER) != 0
                     ))));
                 }
                 let set = |m: u32, bit: u32, on: Option<bool>| match on {
@@ -612,7 +618,7 @@ impl App {
                 if pr.owner_id != self.world.agent_id {
                     return Some(Err(McpError::PermissionDenied("this object is not yours".into())));
                 }
-                if (pr.owner_mask & perm::MODIFY) == 0 {
+                if !crate::world::inventory::actions::can_set_object_next_owner(pr.owner_id, pr.owner_mask, self.world.agent_id) {
                     return Some(Err(McpError::PermissionDenied(
                         "this object is no-modify for you, and Second Life only lets you set next-owner permissions on what you can modify"
                             .into(),
@@ -714,36 +720,21 @@ impl App {
                     .values()
                     .find(|f| !f.library && f.info.type_default == 7)
                     .map_or(self.world.inventory.root, |f| f.info.id);
-                let inv = &self.world.inventory;
-                let before_inventory: HashSet<Uuid> = if let Some(folder) = inv
-                    .folders
-                    .get(&parent)
-                    .filter(|f| f.state == crate::world::inventory::FetchState::Fetched)
-                {
-                    folder
-                        .items
-                        .iter()
-                        .filter_map(|id| inv.items.get(id))
-                        .filter(|it| it.name == name)
-                        .map(|it| it.id)
-                        .collect()
-                } else {
-                    inv.items.values().filter(|it| it.name == name).map(|it| it.id).collect()
-                };
+                let request_id = Uuid::new_v4();
                 self.send(NetCommand::CreateNotecardItem {
-                    request: Uuid::new_v4(),
+                    request: request_id,
                     parent,
                     name: name.clone(),
                     data: encoded.clone(),
                     permissions: None,
                 });
                 p.stage = Stage::NotecardMade {
+                    request_id,
                     name,
-                    parent,
-                    before_inventory,
                     bytes: encoded.len(),
                     replace,
-                    last_checked_gen: None,
+                    created_item: None,
+                    create_error: None,
                 };
                 None
             }
@@ -772,7 +763,18 @@ impl App {
         let Some(idx) = self.world.objects.index_of_uuid(&p.object_uuid) else {
             return Some(Err(McpError::InvalidParams(format!("object {} is gone", p.local_id))));
         };
-        if let Some(old) = items.iter().find(|it| !it.is_folder && it.name == item.name) {
+        if let Err(e) = self.check_object_modify_permission(idx) {
+            return Some(Err(e));
+        }
+        let matches: Vec<&TaskItem> = items.iter().filter(|it| !it.is_folder && it.name == item.name).collect();
+        if matches.len() > 1 {
+            return Some(Err(McpError::InvalidParams(format!(
+                "{} items named '{}' exist in this object: remove duplicates by item_id before replacing",
+                matches.len(),
+                item.name
+            ))));
+        }
+        if let Some(old) = matches.first().copied() {
             if !replace {
                 return Some(Err(McpError::InvalidParams(format!(
                     "'{}' is already in this object: pass replace: true to replace it",
