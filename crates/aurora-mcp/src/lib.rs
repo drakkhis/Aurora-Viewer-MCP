@@ -34,7 +34,7 @@ pub use human_chat::{
 };
 pub use lease::{ControlView, HumanMode, LeaseManager, LeaseSnapshot, QueuedAgent};
 pub use lsd::LinksetDataStore;
-pub use policy::{ApprovalQueue, McpPolicy, PendingApprovalView, PolicyMode, destructive_hints_enabled};
+pub use policy::{ApprovalQueue, ApprovalReason, McpPolicy, PendingApprovalView, PolicyMode, destructive_hints_enabled};
 pub use rate_limit::{RateBucket, RateLimiter};
 pub use router::{McpProfile, McpRouter, ToolAnnotations, ToolDefinition, all_tool_definitions, list_tools_for_profile};
 pub use server::{

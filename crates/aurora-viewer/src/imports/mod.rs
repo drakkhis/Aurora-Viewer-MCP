@@ -1605,6 +1605,7 @@ impl Imports {
             return false;
         }
         let mut images = HashSet::new();
+        let queued_before = self.queue.len();
         for entry in self
             .entries
             .iter()
@@ -1684,6 +1685,9 @@ impl Imports {
                 });
             }
         }
+        if self.queue.len() == queued_before {
+            return false;
+        }
         self.batch = 0;
         for entry in &mut self.entries {
             if self.choice.accepts(entry) && entry.selected && matches!(entry.status, Status::Ready) {
@@ -1718,6 +1722,20 @@ impl Imports {
         }
         // An in-flight paid upload runs to its confirmed result. Cancelling a
         // future step never discards the current server acknowledgement.
+    }
+
+    /// Applies `local_mesh_auto_reload` to importer load preferences and all
+    /// currently loaded local mesh preview entries, returning how many entries updated.
+    pub(crate) fn set_local_mesh_auto_reload(&mut self, enabled: bool) -> usize {
+        self.load_preferences.local_mesh_auto_reload = enabled;
+        let mut updated = 0usize;
+        for entry in &mut self.entries {
+            if entry.local && matches!(entry.source, Some(Source::Mesh(_))) {
+                entry.local_live = enabled;
+                updated += 1;
+            }
+        }
+        updated
     }
     /// Takes back what the row's last failed preview said in the footer, if
     /// it still says it.
