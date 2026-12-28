@@ -2218,6 +2218,7 @@ ui-land-dialogs-warning-clicking-sell-to-anyone-makes-your-land-available = { "A
 build-land-lower = Abaisser
 build-ui-floaters-abandon = Abandonner
 build-ui-floaters-abandon-this-parcel-it-will-return-to-the-region = Abandonner cette parcelle ? Elle reviendra au propriétaire de la région.
+build-ui-tools-abandon-whole-parcel = Seule une parcelle entière qui vous appartient peut être abandonnée : sélectionnez-la en entier, ou tenez-vous dessus sans terrain sélectionné. Pour n’en céder qu’une partie, divisez-la d’abord.
 common-abandon-land = Abandonner le terrain
 ui-inventory-dialogs-discard-changes = Abandonner les modifications
 common-away = Absent
@@ -6054,6 +6055,9 @@ video-memory-full-notice = La mémoire vidéo est pleine et le monde ne peut pas
 shader-notice-compiling = Compilation du shader
 shader-notice-loading = Chargement du shader
 video-memory-full-window-title = { $title } — Mémoire vidéo pleine
+picture-order-title = La mémoire vidéo est pleine
+picture-order-photo = Prise de vue avec l’ordre Standard des surfaces transparentes : la mémoire vidéo est pleine. Vos réglages restent les mêmes.
+picture-order-film = Ce film est réalisé avec l’ordre Standard des surfaces transparentes : la mémoire vidéo est pleine. Vos réglages restent les mêmes.
 busy-pause-forced-notice = Render en pause depuis la Dev Toolbox (R13). Appuyez de nouveau sur R13 pour reprendre.
 toolbar-command-gaming-mode = Mode jeu
 gaming-mode-notice = Mode jeu : Aurora se met en retrait pendant que vous jouez. Revenez sur la fenêtre pour reprendre.
@@ -10463,7 +10467,9 @@ hud-move-locked = Verrouiller le déplacement rapide
 hud-local-scale-reset = Revenir à 100 %
 hud-local-scale-forget = Oublier le réglage mémorisé
 hud-local-scale-help = Maintenez la touche des HUDs : clic gauche pour déplacer, molette pour changer la taille, Maj pour affiner. La taille est mémorisée sur ce PC par nom et créateur, pour ce compte. En édition d’un HUD, la molette sans cette touche zoome la vue de tous les HUDs.
-cli-usage-text = { "Aurora Viewer\u000A\u000AUsage : aurora-viewer [--title <texte>] [--fps-limit <fps>] [--vr] [--language <code>] [--grid <nom>]\u000A                      [--login <prénom> <nom>] [--autologin] [--mcp] [--mcp-port <port>]\u000A                      [--headless] [--offscreen-gpu] [--safe] [--version] [--uninstall] [<slurl>]\u000A\u000A  --title <texte>  Nomme cette fenêtre et son journal (aurora-<texte>.log,\u000A                  aurora-demo-<texte>.log en démo)\u000A  --fps-limit <fps>  Limite cette instance à 1..500 FPS sans enregistrer le réglage\u000A  --language <code>  Force la langue de cette instance (" }{ $languages }{ ")\u000A  --grid <nom>    Démarre sur agni, aditi, une grille enregistrée ou une adresse de connexion (aussi --loginuri <uri>)\u000A  --login <prénom> <nom>  Se connecte tout de suite avec le mot de passe mémorisé de ce compte\u000A  --autologin      Se connecte immédiatement avec le compte mémorisé actif\u000A  --mcp            Démarre le serveur local Model Context Protocol (MCP, port 3847 par défaut)\u000A  --mcp-port <port>  Port du serveur MCP local (implique --mcp)\u000A  --headless       Exécute sans fenêtre ni rendu GPU (implique --mcp)\u000A  --offscreen-gpu  Exécute sans fenêtre avec un rendu GPU hors écran (implique --mcp)\u000A  <slurl>, --url <slurl>  Démarre à ce lieu ; rien n'est lu après. Un viewer déjà\u000A                  ouvert le reçoit à la place\u000A  --vr             Passer en VR dès que le monde s'affiche (casque connecté)\u000A  --safe          Démarre avec les graphismes de secours (le niveau Patate), vos\u000A                  réglages mis de côté, que l'écran de connexion remet\u000A  -V, --version   Affiche la version compilée puis quitte\u000A  --uninstall     Retire ce qu'Aurora a enregistré hors de ses dossiers (liens,\u000A                  coffre d'identifiants, module Blender), l'affiche avec les dossiers restants, puis quitte\u000A  -h, --help      Affiche cette aide\u000A\u000ALes scénarios de test utilisent des variables (AURORA_DEMO=1, AURORA_CAPTURE=...) :\u000Avoir README.md." }
+cli-usage-text-mcp = { "Aurora Viewer\u000A\u000AUsage : aurora-viewer [--title <texte>] [--fps-limit <fps>] [--vr] [--language <code>] [--grid <nom>]\u000A                      [--login <prénom> <nom>] [--autologin] [--mcp] [--mcp-port <port>]\u000A                      [--headless] [--offscreen-gpu] [--safe] [--version] [--uninstall] [<slurl>]\u000A\u000A  --title <texte>  Nomme cette fenêtre et son journal (aurora-<texte>.log,\u000A                  aurora-demo-<texte>.log en démo)\u000A  --fps-limit <fps>  Limite cette instance à 1..500 FPS sans enregistrer le réglage\u000A  --language <code>  Force la langue de cette instance (" }{ $languages }{ ")\u000A  --grid <nom>    Démarre sur agni, aditi, une grille enregistrée ou une adresse de connexion (aussi --loginuri <uri>)\u000A  --login <prénom> <nom>  Se connecte tout de suite avec le mot de passe mémorisé de ce compte\u000A  --autologin      Se connecte immédiatement avec le compte mémorisé actif\u000A  --mcp            Démarre le serveur local Model Context Protocol (MCP, port 3847 par défaut)\u000A  --mcp-port <port>  Port du serveur MCP local (implique --mcp)\u000A  --headless       Exécute sans fenêtre ni rendu GPU (implique --mcp)\u000A  --offscreen-gpu  Exécute sans fenêtre avec un rendu GPU hors écran (implique --mcp)\u000A  <slurl>, --url <slurl>  Démarre à ce lieu ; rien n'est lu après. Un viewer déjà\u000A                  ouvert le reçoit à la place\u000A  --vr             Passer en VR dès que le monde s'affiche (casque connecté)\u000A  --safe          Démarre avec les graphismes de secours (le niveau Patate), vos\u000A                  réglages mis de côté, que l'écran de connexion remet\u000A  -V, --version   Affiche la version compilée puis quitte\u000A  --uninstall     Retire ce qu'Aurora a enregistré hors de ses dossiers (liens,\u000A                  coffre d'identifiants, module Blender), l'affiche avec les dossiers restants, puis quitte\u000A  -h, --help      Affiche cette aide\u000A\u000ALes scénarios de test utilisent des variables (AURORA_DEMO=1, AURORA_CAPTURE=...) :\u000Avoir README.md." }
+cli-mcp-port-missing = valeur de port manquante pour --mcp-port (attendu : 1..=65535)
+cli-mcp-port-invalid = valeur --mcp-port invalide « { $value } » (entier 1..=65535 attendu)
 demo-media-page = { "data:text/html;charset=utf-8,<html><body style='margin:0;height:100vh;background:linear-gradient(135deg,%232a1f4a,%230f6d6d);color:white;font:56px sans-serif;text-align:center'><h1 style='margin:40px 0 10px'>Aurora media</h1><p id='t' style='font-size:90px;margin:10px'>--</p><button onclick=\"document.body.style.background='%237a3b9c';this.textContent='Cliqu%C3%A9 !'\" style='font-size:48px;padding:10px 40px'>Cliquer</button><br><input placeholder='Taper ici' style='font-size:44px;margin-top:30px;width:70%'><script>setInterval(function(){document.getElementById('t').textContent=new Date().toLocaleTimeString()},250)</script></body></html>" }
 demo-nearby-media-page-cinema = { "data:text/html;charset=utf-8,<html><head><title>Cinéma de la place</title></head><body style='margin:0;height:100vh;background:%23402060;color:white;font:64px sans-serif;text-align:center'><h1 style='margin-top:180px'>Cinéma</h1></body></html>" }
 demo-nearby-media-page-next-door = { "data:text/html;charset=utf-8,<html><head><title>Parcelle voisine</title></head><body style='margin:0;height:100vh;background:%23205040;color:white;font:64px sans-serif;text-align:center'><h1 style='margin-top:180px'>Chez le voisin</h1></body></html>" }
@@ -13505,6 +13511,7 @@ ui-land-manage-lock-preview = Vous voyez la parcelle comme un visiteur : rien n'
 ui-land-manage-lock-public = Vous voyez les réglages sans pouvoir les modifier : un terrain public est géré par Linden Lab.
 ui-land-manage-lock-group = Vous voyez les réglages sans pouvoir les modifier : seuls les officiers de { $group } ayant les droits correspondants le peuvent.
 ui-land-manage-lock-owner = Vous voyez les réglages sans pouvoir les modifier : seul le propriétaire de la parcelle le peut.
+ui-land-manage-lock-but-ownership = Ce que vous pouvez encore faire de cette parcelle se trouve dans « { $section } ».
 ui-land-manage-missing-power = Lecture seule : il faut le droit de groupe « { $power } ».
 ui-land-manage-access-estate = Le domaine ne laisse pas les parcelles restreindre leur accès.
 ui-land-manage-set-by-estate = Imposé par le domaine.
@@ -17721,7 +17728,8 @@ agent-control-reason-viewer-login = Lancer la connexion du viewer
 agent-control-reason-viewer-shutdown = Fermer Aurora Viewer
 agent-control-reason-object-delete = Supprimer un objet dans le monde
 agent-control-working = { $agent } utilise le viewer
-agent-control-left = { $minutes } min restantes
+agent-control-left = Reste : { $minutes } min
+mcp-teleport-offer-default = Rejoignez-moi ici !
 agent-control-take-back = Reprendre
 agent-control-take-back-hint = Termine son tour maintenant et tient les agents à l'écart jusqu'à ce que vous choisissiez Me demander ou Laisser entrer
 agent-control-held = Agents en attente

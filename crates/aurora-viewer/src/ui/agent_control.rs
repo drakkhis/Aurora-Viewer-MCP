@@ -29,6 +29,7 @@ const SEND_BUTTON: Vec2 = Vec2::new(82.0, 26.0);
 const CLEAR_BUTTON: Vec2 = Vec2::new(70.0, 22.0);
 const PILL_BUTTON: Vec2 = Vec2::new(86.0, 24.0);
 const MAX_TEXT_HEIGHT: f32 = 96.0;
+const MAX_HEADING_HEIGHT: f32 = 52.0;
 const TRANSCRIPT_MAX_HEIGHT: f32 = 180.0;
 const INPUT_MAX_HEIGHT: f32 = 72.0;
 const TOGGLE_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") { "Cmd+Shift+O" } else { "Ctrl+Shift+O" };
@@ -78,13 +79,23 @@ fn bounded_label(ui: &mut egui::Ui, id_salt: &str, text: impl Into<String>, size
         });
 }
 
+fn bounded_heading(ctx: &egui::Context, ui: &mut egui::Ui, id_salt: &str, text: impl Into<String>, size: f32, color: egui::Color32) {
+    ScrollArea::vertical()
+        .id_salt(id_salt)
+        .max_height(MAX_HEADING_HEIGHT)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.label(heading(ctx, text, size, color));
+        });
+}
+
 fn localized_approval_summary(reason: &ApprovalReason) -> String {
     match reason {
-        ApprovalReason::PayAvatar { amount } => aurora_i18n::tr!("agent-control-reason-pay-avatar", amount = amount.to_string()),
+        ApprovalReason::PayAvatar { amount } => aurora_i18n::tr!("agent-control-reason-pay-avatar", amount = aurora_i18n::integer(*amount)),
         ApprovalReason::PayObject { local_id, amount } => aurora_i18n::tr!(
             "agent-control-reason-pay-object",
             local_id = local_id.to_string(),
-            amount = amount.to_string()
+            amount = aurora_i18n::integer(*amount)
         ),
         ApprovalReason::AssetUpload => aurora_i18n::tr!("agent-control-reason-asset-upload").into(),
         ApprovalReason::AssetUploadUi => aurora_i18n::tr!("agent-control-reason-asset-upload-ui").into(),
@@ -259,12 +270,14 @@ fn draw_lease_and_approval_section(
     out: &mut Option<AgentControlAction>,
 ) {
     if let Some(req) = pending_approval {
-        ui.label(heading(
+        bounded_heading(
             ctx,
+            ui,
+            "agent_control_approval_heading",
             aurora_i18n::tr!("agent-control-approval", tool = req.tool.clone()),
             13.5,
             p.ink,
-        ));
+        );
         let summary = localized_approval_summary(&req.reason);
         if !summary.is_empty() {
             bounded_label(ui, "agent_control_approval_summary", summary, 12.0, p.ink);
@@ -283,12 +296,14 @@ fn draw_lease_and_approval_section(
         }
     }
     if let Some(ask) = &view.asking {
-        ui.label(heading(
+        bounded_heading(
             ctx,
+            ui,
+            "agent_control_asks_heading",
             aurora_i18n::tr!("agent-control-asks", agent = ask.owner.clone()),
             14.0,
             p.ink,
-        ));
+        );
         let purpose = if ask.purpose.is_empty() {
             aurora_i18n::tr!("agent-control-no-purpose").to_owned()
         } else {
@@ -322,12 +337,14 @@ fn draw_lease_and_approval_section(
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(WIDTH - BUTTON.x - 12.0);
-                ui.label(heading(
+                bounded_heading(
                     ctx,
+                    ui,
+                    "agent_control_working_heading",
                     aurora_i18n::tr!("agent-control-working", agent = active.owner.clone()),
                     13.5,
                     p.ink,
-                ));
+                );
                 if !active.purpose.is_empty() {
                     bounded_label(ui, "agent_control_active_purpose", active.purpose.clone(), 12.0, p.ink);
                 }
