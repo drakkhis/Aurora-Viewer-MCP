@@ -248,8 +248,18 @@ impl BuildTransactionManager {
 /// Pending viewport capture request awaiting the next GPU frame readback.
 struct PendingCapture {
     include_ui: bool,
+    include_hud: bool,
     dispatched_to_renderer: bool,
     reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+}
+
+/// Active upload fee budget reservation that is converted into confirmed
+/// `session_upload_spent` only as `Imports::spent` advances and released if
+/// preparation fails before any paid upload completes.
+#[derive(Debug, Clone, Copy)]
+struct UploadReservation {
+    reserved: i32,
+    imports_spent_baseline: i32,
 }
 
 /// Pending LSL script source read request.
@@ -494,7 +504,10 @@ pub struct McpBridge {
     pending_script_inspects: VecDeque<PendingScriptInspect>,
     pending_script_creations: VecDeque<PendingScriptCreation>,
     pending_contents: VecDeque<contents::PendingContents>,
-    early_copied_folders: HashMap<Uuid, Result<Uuid, String>>,
+    pub(crate) mcp_owned_copy_requests: HashSet<Uuid>,
+    pub(crate) early_copied_folders: HashMap<Uuid, Result<Uuid, String>>,
+    pub(crate) mcp_owned_notecard_requests: HashSet<Uuid>,
+    pub(crate) early_notecard_saves: HashMap<Uuid, Result<Uuid, String>>,
     pending_takes: VecDeque<PendingTake>,
     claimed_take_item_ids: HashSet<Uuid>,
     pending_saves: VecDeque<PendingSaveToContents>,
@@ -512,7 +525,8 @@ pub struct McpBridge {
     claimed_duplicate_ids: HashSet<u32>,
     pending_media_edits: VecDeque<building::PendingMediaEdit>,
     rez_probed_uuids: HashSet<Uuid>,
-    pre_lease_local_env: Option<Option<crate::world::eep_env::LocalEnv>>,
+    pre_lease_local_env: Option<crate::world::eep_env::LocalEnvSnapshot>,
+    pending_env_rollback: Option<(Option<crate::world::eep_env::LocalEnvSnapshot>, u8)>,
     pending_folder_creates: VecDeque<inv_tools::PendingFolderCreate>,
     pending_inv_moves: VecDeque<inv_tools::PendingInvMove>,
     pending_inv_renames: VecDeque<inv_tools::PendingInvRename>,
@@ -532,6 +546,7 @@ pub struct McpBridge {
     session_lindens_spent: i32,
     /// L$ spent on uploads through MCP this session (AURORA_MCP_UPLOAD_BUDGET).
     session_upload_spent: i32,
+    pending_upload_reservation: Option<UploadReservation>,
     /// The walk an MCP agent started (avatar_walk_to): its deadline and how it ended.
     mcp_walk: Option<McpWalk>,
     /// The operation id of the most recent MCP teleport request awaiting completion.
@@ -597,6 +612,14 @@ impl McpBridge {
     #[inline]
     pub(super) fn mcp_capture_in_flight(&self) -> bool {
         self.pending_captures.front().is_some_and(|p| p.dispatched_to_renderer)
+    }
+
+    #[inline]
+    pub(super) fn mcp_capture_hud_override(&self) -> Option<bool> {
+        self.pending_captures
+            .front()
+            .filter(|p| p.dispatched_to_renderer)
+            .map(|p| p.include_hud)
     }
 
     pub(super) fn pending_save_uuids(&self) -> impl Iterator<Item = Uuid> + '_ {
@@ -1261,6 +1284,12 @@ impl App {
                 self.mcp_apply_rollbacks(rollbacks);
             }
         }
+        // Retry any environment rollback previously refused by an active RLVa @setenv lock.
+        if !self.world.eep.rlva_locked
+            && let Some((saved_local, time_of_day)) = self.mcp_bridge.pending_env_rollback.take()
+        {
+            self.apply_env_rollback_snapshot(saved_local, time_of_day);
+        }
         let start = Instant::now();
 
         if let Some(snapshot) = &self.mcp_bridge.status_snapshot
@@ -1327,6 +1356,13 @@ impl App {
         }
     }
 
+    /// Per-frame HUD visibility override while an MCP viewport capture is
+    /// dispatched to the renderer (honors `include_hud` without mutating
+    /// `self.settings.show_huds`).
+    pub(super) fn mcp_capture_hud_override(&self) -> Option<bool> {
+        self.mcp_bridge.mcp_capture_hud_override()
+    }
+
     fn progress_mcp_state_machines(&mut self, renderer: Option<&mut Renderer>) {
         let now = Instant::now();
 
@@ -1342,6 +1378,20 @@ impl App {
                 .poll(&self.egui_ctx, &self.scene.jobs, &self.world, &self.settings.inventory);
             for command in commands {
                 self.send(command);
+            }
+        }
+
+        // Convert confirmed paid uploads into `session_upload_spent` and release
+        // any unused reservation once the importer finishes or fails before upload.
+        if let Some(res) = self.mcp_bridge.pending_upload_reservation.as_mut() {
+            let delta = self.imports.spent.saturating_sub(res.imports_spent_baseline).max(0);
+            if delta > 0 {
+                self.mcp_bridge.session_upload_spent = self.mcp_bridge.session_upload_spent.saturating_add(delta);
+                res.reserved = res.reserved.saturating_sub(delta);
+                res.imports_spent_baseline = self.imports.spent;
+            }
+            if !self.imports.busy() {
+                self.mcp_bridge.pending_upload_reservation = None;
             }
         }
 
@@ -1461,9 +1511,11 @@ impl App {
                 .objects
                 .get(&inspect.object_uuid)
                 .is_some_and(|inv| !inv.loading);
-            if loaded || now.duration_since(inspect.started_at) > Duration::from_secs(3) {
+            if loaded {
                 let resp = self.build_script_inspect_json(inspect.local_id, inspect.object_uuid);
                 let _ = inspect.reply_tx.send(resp);
+            } else if now.duration_since(inspect.started_at) > Duration::from_secs(3) {
+                let _ = inspect.reply_tx.send(Err(McpError::Timeout(3000)));
             } else {
                 remaining_inspects.push_back(inspect);
             }
@@ -2389,18 +2441,25 @@ impl App {
                 }))));
             }
             ViewerRequest::EventsRead { after } => {
-                let (events, last_seq) = match &self.mcp_bridge.events {
-                    Some(bus) => {
-                        let (evs, _, last, _) = bus.read_for_session("default", Some(after), None, 200);
-                        (evs.into_iter().map(|e| e.to_json()).collect::<Vec<Value>>(), last)
-                    }
-                    None => (Vec::new(), 0),
+                let resp = match &self.mcp_bridge.events {
+                    Some(bus) => match bus.read_for_session("default", Some(after), None, 200) {
+                        Ok((evs, _, last, _)) => {
+                            let events: Vec<Value> = evs.into_iter().map(|e| e.to_json()).collect();
+                            Ok(ViewerResponse::Json(json!({
+                                "count": events.len(),
+                                "last_seq": last,
+                                "events": events,
+                            })))
+                        }
+                        Err(e) => Err(e),
+                    },
+                    None => Ok(ViewerResponse::Json(json!({
+                        "count": 0,
+                        "last_seq": 0,
+                        "events": [],
+                    }))),
                 };
-                let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
-                    "count": events.len(),
-                    "last_seq": last_seq,
-                    "events": events,
-                }))));
+                let _ = reply_tx.send(resp);
             }
             ViewerRequest::RadarScanAvatars { max_radius_m, limit } => {
                 self.world.objects.refresh_labelled();
@@ -2598,9 +2657,6 @@ impl App {
                 timeout_ms,
                 op_id,
             } => {
-                if allow_flying {
-                    self.world.agent.flying = true;
-                }
                 let target = Vec3::from_array(position);
                 // a double click's walk: the point must be one RLVa lets a
                 // local teleport reach (@tplocal, @sittp, @unsit when seated)
@@ -2618,6 +2674,9 @@ impl App {
                         "stop_distance must be a finite positive number".into(),
                     )));
                     return;
+                }
+                if allow_flying {
+                    self.world.agent.flying = true;
                 }
                 let now = Instant::now();
                 let pilot =
@@ -2662,7 +2721,7 @@ impl App {
                 }))));
             }
             ViewerRequest::NavStop => {
-                self.autopilot = None;
+                self.stop_autopilot(true);
                 self.mcp_finish_walk("stopped");
                 let pos = self.world.agent.position;
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
@@ -2987,10 +3046,16 @@ impl App {
             ViewerRequest::ViewportCapture {
                 buffer_type,
                 include_ui,
-                include_hud: _,
+                include_hud,
                 max_dimensions,
             } => match buffer_type {
                 CaptureBufferType::DepthNormalized => {
+                    let _ = reply_tx.send(Err(McpError::NotImplemented(
+                        "rendered GPU DepthNormalized readback is not implemented; use buffer_type 'DepthApprox' for coarse bounding-sphere + ground-plane approximation"
+                            .into(),
+                    )));
+                }
+                CaptureBufferType::DepthApprox => {
                     self.spawn_normalized_depth_frame(max_dimensions.0, max_dimensions.1, renderer.as_deref(), reply_tx);
                 }
                 CaptureBufferType::ColorRgb => {
@@ -3005,6 +3070,7 @@ impl App {
                     } else {
                         self.mcp_bridge.pending_captures.push_back(PendingCapture {
                             include_ui,
+                            include_hud,
                             dispatched_to_renderer: false,
                             reply_tx,
                         });
@@ -3013,7 +3079,7 @@ impl App {
             },
             ViewerRequest::InventoryBrowse {
                 folder_id_or_path,
-                depth: _,
+                depth,
                 limit,
             } => {
                 // a UUID, "/" for the root, or a path resolved name by name: an
@@ -3026,7 +3092,7 @@ impl App {
                 } else {
                     self.resolve_inventory_path(wanted).map(Some)
                 };
-                let resp = folder_uuid.and_then(|f| self.handle_mcp_inventory_browse(f, None, None, false, limit));
+                let resp = folder_uuid.and_then(|f| self.handle_mcp_inventory_browse(f, None, None, false, usize::from(depth), limit));
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::InventoryOffers => {
@@ -3049,8 +3115,17 @@ impl App {
                 worn_only,
                 limit,
             } => {
-                let folder_uuid = folder_id.as_deref().and_then(|s| Uuid::parse_str(s.trim()).ok());
-                let resp = self.handle_mcp_inventory_browse(folder_uuid, Some(query), asset_type, worn_only, limit);
+                let folder_uuid = match folder_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(s) => match Uuid::parse_str(s) {
+                        Ok(id) => Some(id),
+                        Err(e) => {
+                            let _ = reply_tx.send(Err(McpError::InvalidParams(format!("invalid folder_id UUID '{s}': {e}"))));
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                let resp = self.handle_mcp_inventory_browse(folder_uuid, Some(query), asset_type, worn_only, 1, limit);
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::AppearanceGetWorn => {
@@ -4335,7 +4410,7 @@ impl App {
             let frame = RawCapturedFrame {
                 width: w,
                 height: h,
-                buffer_type: CaptureBufferType::DepthNormalized,
+                buffer_type: CaptureBufferType::DepthApprox,
                 rgba_bytes: rgba,
                 near_clip: near,
                 far_clip: far,
@@ -4524,12 +4599,14 @@ impl App {
         search_query: Option<String>,
         asset_type_filter: Option<String>,
         worn_only: bool,
+        depth: usize,
         limit: usize,
     ) -> Result<ViewerResponse, McpError> {
         let inv = &self.world.inventory;
         let query = search_query.unwrap_or_default().to_ascii_lowercase();
         let type_filter = asset_type_filter.unwrap_or_default().to_ascii_lowercase();
-        let worn_set = worn_only.then(|| self.world.outfit_attachment_items());
+        let worn_set: Option<HashSet<Uuid>> =
+            worn_only.then(|| crate::ui::appearance::items::worn_labels(&self.world).into_keys().collect());
         let asset_ids = crate::world::inventory::asset_ids::AssetIds::of(&self.world);
 
         let matches_type = |asset_type: i32| -> bool {
@@ -4554,6 +4631,31 @@ impl App {
             }
         };
 
+        let scope_folders: Option<HashSet<Uuid>> = (worn_only || !query.is_empty()).then_some(folder_uuid).flatten().map(|root| {
+            let mut allowed = HashSet::new();
+            let mut stack = vec![root];
+            while let Some(fid) = stack.pop() {
+                if allowed.insert(fid)
+                    && let Some(f) = inv.folders.get(&fid)
+                {
+                    for &child in &f.children {
+                        stack.push(child);
+                    }
+                }
+            }
+            // Include folders whose parent chain points into `allowed` even if `children` wasn't hydrated.
+            let mut grew = true;
+            while grew {
+                grew = false;
+                for f in inv.folders.values() {
+                    if allowed.contains(&f.info.parent) && allowed.insert(f.info.id) {
+                        grew = true;
+                    }
+                }
+            }
+            allowed
+        });
+
         let mut folders_out = Vec::new();
         let mut items_out = Vec::new();
 
@@ -4561,6 +4663,7 @@ impl App {
             if let Some(worn) = &worn_set {
                 for id in worn {
                     if let Some(item) = inv.items.get(id)
+                        && scope_folders.as_ref().is_none_or(|scope| scope.contains(&item.parent))
                         && matches_type(item.asset_type)
                     {
                         items_out.push(self.serialize_inventory_item(item, &asset_ids));
@@ -4571,30 +4674,6 @@ impl App {
                 }
             }
         } else if !query.is_empty() {
-            let scope_folders: Option<HashSet<Uuid>> = folder_uuid.map(|root| {
-                let mut allowed = HashSet::new();
-                let mut stack = vec![root];
-                while let Some(fid) = stack.pop() {
-                    if allowed.insert(fid)
-                        && let Some(f) = inv.folders.get(&fid)
-                    {
-                        for &child in &f.children {
-                            stack.push(child);
-                        }
-                    }
-                }
-                // Include folders whose parent chain points into `allowed` even if `children` wasn't hydrated.
-                let mut grew = true;
-                while grew {
-                    grew = false;
-                    for f in inv.folders.values() {
-                        if allowed.contains(&f.info.parent) && allowed.insert(f.info.id) {
-                            grew = true;
-                        }
-                    }
-                }
-                allowed
-            });
             for folder in inv.folders.values() {
                 if scope_folders
                     .as_ref()
@@ -4634,30 +4713,43 @@ impl App {
                 }
             }
         } else {
+            let max_depth = depth.clamp(1, 5);
             let root_id = folder_uuid.unwrap_or(inv.root);
-            if let Some(folder) = inv.folders.get(&root_id) {
-                for child_id in &folder.children {
-                    if let Some(child) = inv.folders.get(child_id) {
-                        folders_out.push(json!({
-                            "uuid": child.info.id.to_string(),
-                            "parent_id": child.info.parent.to_string(),
-                            "path": self.inventory_folder_path(child.info.id),
-                            "name": child.info.name,
-                            "type_default": child.info.type_default,
-                            "library": child.library,
-                        }));
-                        if folders_out.len() >= limit {
-                            break;
+            let mut visited = HashSet::new();
+            let mut queue = VecDeque::new();
+            if visited.insert(root_id) {
+                queue.push_back((root_id, 1usize));
+            }
+            while let Some((cur_id, level)) = queue.pop_front() {
+                let Some(folder) = inv.folders.get(&cur_id) else {
+                    continue;
+                };
+                for &child_id in &folder.children {
+                    if let Some(child) = inv.folders.get(&child_id) {
+                        if folders_out.len() < limit {
+                            folders_out.push(json!({
+                                "uuid": child.info.id.to_string(),
+                                "parent_id": child.info.parent.to_string(),
+                                "path": self.inventory_folder_path(child.info.id),
+                                "name": child.info.name,
+                                "type_default": child.info.type_default,
+                                "library": child.library,
+                            }));
+                        }
+                        if level < max_depth && visited.insert(child_id) {
+                            queue.push_back((child_id, level + 1));
                         }
                     }
                 }
-                for item_id in &folder.items {
-                    if let Some(item) = inv.items.get(item_id)
-                        && matches_type(item.asset_type)
-                    {
-                        items_out.push(self.serialize_inventory_item(item, &asset_ids));
-                        if items_out.len() >= limit {
-                            break;
+                if items_out.len() < limit {
+                    for item_id in &folder.items {
+                        if let Some(item) = inv.items.get(item_id)
+                            && matches_type(item.asset_type)
+                        {
+                            items_out.push(self.serialize_inventory_item(item, &asset_ids));
+                            if items_out.len() >= limit {
+                                break;
+                            }
                         }
                     }
                 }
@@ -5261,6 +5353,7 @@ impl App {
     pub(super) fn handle_mcp_lsl_write(
         &mut self,
         object_local_id: u32,
+        expected_identity: Option<(aurora_net::RegionHandle, Uuid)>,
         script_item_id: Option<Uuid>,
         script_name: String,
         source_code: String,
@@ -5337,17 +5430,52 @@ impl App {
             let _ = reply_tx.send(Err(McpError::NotInWorld));
             return;
         };
-        let (idx, _) = match self.resolve_prim_by_local_id(object_local_id) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = reply_tx.send(Err(e));
+        let (idx, object_uuid) = if let Some((expected_handle, expected_uuid)) = expected_identity {
+            if handle != expected_handle {
+                let _ = reply_tx.send(Err(McpError::InvalidParams(format!(
+                    "target object {expected_uuid} (local_id {object_local_id}) is no longer in the current main region"
+                ))));
                 return;
             }
+            let Some(idx) = self.world.objects.index_of_uuid(&expected_uuid) else {
+                let _ = reply_tx.send(Err(McpError::InvalidParams(format!(
+                    "target object {expected_uuid} (local_id {object_local_id}) is no longer present"
+                ))));
+                return;
+            };
+            let matches = self
+                .world
+                .objects
+                .get(idx)
+                .is_some_and(|o| o.key.region == expected_handle && o.key.local_id == object_local_id && o.full_id == expected_uuid);
+            if !matches {
+                let _ = reply_tx.send(Err(McpError::InvalidParams(format!(
+                    "target object {expected_uuid} (local_id {object_local_id}) no longer matches its fetched region/local_id"
+                ))));
+                return;
+            }
+            (idx, expected_uuid)
+        } else {
+            let (idx, _) = match self.resolve_prim_by_local_id(object_local_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = reply_tx.send(Err(e));
+                    return;
+                }
+            };
+            let Some(uuid) = self.world.objects.get(idx).map(|o| o.full_id) else {
+                let _ = reply_tx.send(Err(McpError::InvalidParams(format!(
+                    "prim with local_id {object_local_id} not found"
+                ))));
+                return;
+            };
+            (idx, uuid)
         };
         if let Err(e) = self.check_object_modify_permission(idx) {
             let _ = reply_tx.send(Err(e));
             return;
         }
+        let _ = object_uuid;
         let object_uuid = self.world.objects.get(idx).unwrap().full_id;
         self.build.request_contents(&self.world, idx, false);
         self.flush_build();
@@ -5749,21 +5877,11 @@ impl App {
                     restored += 1;
                 }
                 RollbackAction::RestoreEnvironment { time_of_day } => {
-                    if let Some(saved_local) = self.mcp_bridge.pre_lease_local_env.as_ref() {
-                        if self.world.eep.restore_local_snapshot(saved_local.clone()) {
-                            self.mcp_bridge.pre_lease_local_env = None;
-                            self.panels.time_of_day = time_of_day;
-                            self.settings.time_of_day = time_of_day;
-                            restored += 1;
-                        }
-                    } else if !self.world.eep.rlva_locked {
-                        if time_of_day == 0 {
-                            self.world.eep.clear_local();
-                        } else {
-                            self.world.eep.set_time_of_day(time_of_day);
-                        }
-                        self.panels.time_of_day = time_of_day;
-                        self.settings.time_of_day = time_of_day;
+                    let saved_local = self.mcp_bridge.pre_lease_local_env.take();
+                    if self.world.eep.rlva_locked {
+                        self.mcp_bridge.pending_env_rollback = Some((saved_local, time_of_day));
+                    } else if self.apply_env_rollback_snapshot(saved_local, time_of_day) {
+                        self.mcp_bridge.pending_env_rollback = None;
                         restored += 1;
                     }
                 }
@@ -5775,6 +5893,28 @@ impl App {
             }
         }
         restored
+    }
+
+    fn apply_env_rollback_snapshot(&mut self, saved_local: Option<crate::world::eep_env::LocalEnvSnapshot>, time_of_day: u8) -> bool {
+        if let Some(saved_local) = saved_local {
+            if self.world.eep.restore_local_snapshot(saved_local) {
+                self.panels.time_of_day = time_of_day;
+                self.settings.time_of_day = time_of_day;
+                return true;
+            }
+            return false;
+        }
+        if self.world.eep.rlva_locked {
+            return false;
+        }
+        if time_of_day == 0 {
+            self.world.eep.clear_local();
+        } else {
+            self.world.eep.set_time_of_day(time_of_day);
+        }
+        self.panels.time_of_day = time_of_day;
+        self.settings.time_of_day = time_of_day;
+        true
     }
 
     /// The agents' control bar & local Agent Chat drawer: who has the viewer,
@@ -6386,12 +6526,13 @@ impl App {
                     ));
                 };
                 let budget = self.mcp_bridge.effective_policy().upload_budget.max(0);
-                let next = self.mcp_bridge.session_upload_spent.saturating_add(cost.max(0));
+                let reserved = self.mcp_bridge.pending_upload_reservation.map_or(0, |r| r.reserved);
+                let effective_spent = self.mcp_bridge.session_upload_spent.saturating_add(reserved);
+                let next = effective_spent.saturating_add(cost.max(0));
                 if next > budget {
                     return Err(McpError::PermissionDenied(format!(
                         "this upload costs L${cost}, past the MCP upload budget of L${budget} for this session \
-                         (L${} already spent; raise AURORA_MCP_UPLOAD_BUDGET to allow more)",
-                        self.mcp_bridge.session_upload_spent
+                         (L${effective_spent} already spent or reserved; raise AURORA_MCP_UPLOAD_BUDGET to allow more)"
                     )));
                 }
                 if !self
@@ -6404,7 +6545,10 @@ impl App {
                         self.imports.message.clone()
                     }));
                 }
-                self.mcp_bridge.session_upload_spent = next;
+                self.mcp_bridge.pending_upload_reservation = Some(UploadReservation {
+                    reserved: cost.max(0),
+                    imports_spent_baseline: self.imports.spent,
+                });
             }
             "clear" | "remove" => {
                 if self.imports.busy() {
@@ -7005,7 +7149,7 @@ impl App {
                 "dialog_id": 1,
                 "title": "Import",
                 "choice": format!("{:?}", self.imports.choice),
-                "ready_for_path": !self.imports.busy(),
+                "ready_for_path": !self.imports.busy() && self.imports.pending_files.is_none(),
             }));
         }
         json!({
@@ -7869,6 +8013,7 @@ impl App {
             self.handle_mcp_lsl_write(
                 local_id,
                 None,
+                None,
                 "New Particle Script".to_string(),
                 clear_lsl,
                 true,
@@ -7957,6 +8102,7 @@ impl App {
         let script_source = params.script(obj_uuid, include_texture);
         self.handle_mcp_lsl_write(
             local_id,
+            None,
             None,
             "New Particle Script".to_string(),
             script_source,
@@ -9141,7 +9287,7 @@ impl App {
                 .or_else(|| self.world.social.avatar_names.complete(&p.agent_id))
                 .unwrap_or_else(|| p.agent_id.to_string());
 
-            let user_volume = self.voice.user_volume(&p.agent_id);
+            let user_volume = self.world.calls.volume(&p.agent_id);
             let user_muted = self.voice.is_muted(&p.agent_id);
 
             list.push(json!({
@@ -9469,7 +9615,7 @@ mod tests {
             ..Default::default()
         };
         bridge.push_event("region", "RegionRestart", serde_json::json!({ "seconds": 120 }));
-        let (evs, _, last_seq, _) = bus.read_for_session("agent-1", None, None, 10);
+        let (evs, _, last_seq, _) = bus.read_for_session("agent-1", None, None, 10).unwrap();
         assert_eq!(last_seq, 1);
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].source, "region");
@@ -10116,5 +10262,58 @@ mod tests {
         assert!(second.is_some());
         assert_eq!(second.unwrap().0.as_deref(), Some("B"));
         assert!(mgr.claimed_local_ids.is_empty(), "claims clear once pending_rez drains");
+    }
+
+    #[test]
+    fn contents_copy_callbacks_only_buffer_mcp_owned_requests() {
+        let mut bridge = super::McpBridge::default();
+        let ui_req = Uuid::new_v4();
+        let ui_folder = Uuid::new_v4();
+        bridge.record_contents_copy_created(ui_req, ui_folder);
+        bridge.record_contents_copy_failed(Uuid::new_v4(), "ui err".into());
+        assert!(
+            bridge.early_copied_folders.is_empty(),
+            "ordinary UI copy callbacks must not leak into early_copied_folders"
+        );
+
+        let mcp_req = Uuid::new_v4();
+        let mcp_folder = Uuid::new_v4();
+        bridge.mcp_owned_copy_requests.insert(mcp_req);
+        bridge.record_contents_copy_created(mcp_req, mcp_folder);
+        assert_eq!(bridge.early_copied_folders.remove(&mcp_req), Some(Ok(mcp_folder)));
+        assert!(!bridge.mcp_owned_copy_requests.contains(&mcp_req));
+    }
+
+    #[test]
+    fn notecard_save_callbacks_only_buffer_mcp_owned_requests() {
+        let mut bridge = super::McpBridge::default();
+        let other_req = Uuid::new_v4();
+        assert!(!bridge.record_contents_notecard_saved(other_req, Ok(Uuid::new_v4())));
+        assert!(bridge.early_notecard_saves.is_empty());
+
+        let owned_req = Uuid::new_v4();
+        let created_item = Uuid::new_v4();
+        bridge.mcp_owned_notecard_requests.insert(owned_req);
+        assert!(bridge.record_contents_notecard_saved(owned_req, Ok(created_item)));
+        assert_eq!(bridge.early_notecard_saves.remove(&owned_req), Some(Ok(created_item)));
+        assert!(!bridge.mcp_owned_notecard_requests.contains(&owned_req));
+    }
+
+    #[test]
+    fn pending_capture_hud_override_applies_only_while_dispatched() {
+        let mut bridge = super::McpBridge::default();
+        assert_eq!(bridge.mcp_capture_hud_override(), None);
+        let (tx, _rx) = oneshot::channel();
+        bridge.pending_captures.push_back(super::PendingCapture {
+            include_ui: false,
+            include_hud: false,
+            dispatched_to_renderer: false,
+            reply_tx: tx,
+        });
+        assert_eq!(bridge.mcp_capture_hud_override(), None);
+        bridge.pending_captures.front_mut().unwrap().dispatched_to_renderer = true;
+        assert_eq!(bridge.mcp_capture_hud_override(), Some(false));
+        bridge.pending_captures.front_mut().unwrap().include_hud = true;
+        assert_eq!(bridge.mcp_capture_hud_override(), Some(true));
     }
 }

@@ -25,6 +25,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+/// Maximum participant count accepted by `im_session_send` before hitting the viewer main thread.
+const MAX_CONFERENCE_PARTICIPANTS: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpProfile {
     Compact,
@@ -691,7 +694,8 @@ impl McpRouter {
                     .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect());
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200) as usize;
                 let (events, used_after, last_seq, subscribed) =
-                    self.events.read_for_session(eff_session, after, sources_override.as_deref(), limit);
+                    self.events
+                        .read_for_session(eff_session, after, sources_override.as_deref(), limit)?;
                 let events_json: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
                 Ok(text_block(json!({
                     "session_id": eff_session,
@@ -1005,6 +1009,13 @@ impl McpRouter {
                         5000,
                     )
                     .await?;
+                if let Some(target) = target_uuid {
+                    self.events.publish(
+                        "im",
+                        "outgoing_im",
+                        json!({ "target_uuid": target.to_string(), "channel": channel }),
+                    );
+                }
                 Ok(text_block(into_json(resp)))
             }
 
@@ -1441,11 +1452,12 @@ impl McpRouter {
                     .or_else(|| args.get("layer"))
                     .and_then(Value::as_str)
                     .unwrap_or("ColorRgb")
+                    .trim()
                     .to_ascii_lowercase();
-                let buffer_type = if layer_str.contains("depth") {
-                    CaptureBufferType::DepthNormalized
-                } else {
-                    CaptureBufferType::ColorRgb
+                let buffer_type = match layer_str.as_str() {
+                    "depthapprox" | "depth_approx" | "approx_depth" => CaptureBufferType::DepthApprox,
+                    s if s.contains("depth") => CaptureBufferType::DepthNormalized,
+                    _ => CaptureBufferType::ColorRgb,
                 };
                 let include_ui = args
                     .get("include_ui")
@@ -3236,6 +3248,11 @@ impl McpRouter {
                 let group_id = parse_opt_uuid(args, "group_id")?;
                 let target_uuid = parse_opt_uuid(args, "target_uuid")?;
                 let participants = parse_uuid_vec(args, "participants")?;
+                if participants.len() > MAX_CONFERENCE_PARTICIPANTS {
+                    return Err(McpError::InvalidParams(format!(
+                        "participants exceeds maximum of {MAX_CONFERENCE_PARTICIPANTS} residents"
+                    )));
+                }
                 let action = args.get("action").and_then(Value::as_str).unwrap_or("send").to_owned();
                 let message = args.get("message").and_then(Value::as_str).map(str::to_owned);
                 if action != "leave" {
@@ -3259,6 +3276,7 @@ impl McpRouter {
                         "leaving a session requires 'session_id' or 'group_id'".into(),
                     ));
                 }
+                let is_send = action != "leave";
                 let resp = self
                     .send_to_viewer(
                         lease_id,
@@ -3273,6 +3291,17 @@ impl McpRouter {
                         5_000,
                     )
                     .await?;
+                if is_send {
+                    self.events.publish(
+                        "im",
+                        "outgoing_im",
+                        json!({
+                            "session_id": session_id.map(|u| u.to_string()),
+                            "group_id": group_id.map(|u| u.to_string()),
+                            "target_uuid": target_uuid.map(|u| u.to_string()),
+                        }),
+                    );
+                }
                 Ok(text_block(into_json(resp)))
             }
 
@@ -3578,7 +3607,7 @@ impl McpRouter {
 
             "prim_set_media" => {
                 let local_id = parse_req_u32(args, "local_id")?;
-                let face = args.get("face").and_then(Value::as_u64).unwrap_or(0) as u8;
+                let face = parse_opt_face_u8(args.get("face"), "face")?.unwrap_or(0);
                 let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
                 let resp = self
                     .send_to_viewer(
@@ -4328,11 +4357,35 @@ fn validate_dry_run_args(name: &str, args: &Value) -> Result<(), McpError> {
                 return Err(McpError::InvalidParams("build_transaction supports at most 128 ops".into()));
             }
             for (idx, op) in ops.iter().enumerate() {
-                if let Some(v) = op.get("local_id").filter(|v| !v.is_null()) {
-                    parse_u32_value(v, &format!("ops[{idx}].local_id"))?;
+                if !op.is_object() {
+                    return Err(McpError::InvalidParams(format!("ops[{idx}] must be an object")));
                 }
+                let kind = op
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| McpError::InvalidParams(format!("ops[{idx}] missing string 'op'")))?;
+                if !matches!(
+                    kind,
+                    "transform" | "shape" | "material" | "gltf_material" | "metadata" | "physics" | "prim_media"
+                ) {
+                    return Err(McpError::InvalidParams(format!("ops[{idx}] unknown op '{kind}'")));
+                }
+                let raw_lid = op
+                    .get("local_id")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| McpError::InvalidParams(format!("ops[{idx}] missing 'local_id'")))?;
+                parse_u32_value(raw_lid, &format!("ops[{idx}].local_id"))?;
                 if let Some(v) = op.get("root_local_id").filter(|v| !v.is_null()) {
                     parse_u32_value(v, &format!("ops[{idx}].root_local_id"))?;
+                }
+                match kind {
+                    "material" | "gltf_material" => {
+                        parse_opt_face_i32(op.get("face"), &format!("ops[{idx}].face"))?;
+                    }
+                    "prim_media" => {
+                        parse_opt_face_u8(op.get("face"), &format!("ops[{idx}].face"))?;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -4341,6 +4394,11 @@ fn validate_dry_run_args(name: &str, args: &Value) -> Result<(), McpError> {
             let group_id = parse_opt_uuid(args, "group_id")?;
             let target_uuid = parse_opt_uuid(args, "target_uuid")?;
             let participants = parse_uuid_vec(args, "participants")?;
+            if participants.len() > MAX_CONFERENCE_PARTICIPANTS {
+                return Err(McpError::InvalidParams(format!(
+                    "participants exceeds maximum of {MAX_CONFERENCE_PARTICIPANTS} residents"
+                )));
+            }
             let action = args.get("action").and_then(Value::as_str).unwrap_or("send");
             if action != "leave" {
                 let msg = args
@@ -4822,6 +4880,33 @@ fn parse_opt_i32(args: &Value, key: &str) -> Result<Option<i32>, McpError> {
     i32::try_from(n)
         .map(Some)
         .map_err(|_| McpError::InvalidParams(format!("'{key}' ({n}) is outside i32 range")))
+}
+
+fn parse_opt_face_u8(v: Option<&Value>, key: &str) -> Result<Option<u8>, McpError> {
+    let Some(val) = v.filter(|x| !x.is_null()) else {
+        return Ok(None);
+    };
+    let n = val
+        .as_i64()
+        .ok_or_else(|| McpError::InvalidParams(format!("'{key}' must be an integer 0..=255")))?;
+    u8::try_from(n)
+        .map(Some)
+        .map_err(|_| McpError::InvalidParams(format!("'{key}' out of range (expected 0..=255, got {n})")))
+}
+
+fn parse_opt_face_i32(v: Option<&Value>, key: &str) -> Result<Option<i32>, McpError> {
+    let Some(val) = v.filter(|x| !x.is_null()) else {
+        return Ok(None);
+    };
+    let n = val
+        .as_i64()
+        .ok_or_else(|| McpError::InvalidParams(format!("'{key}' must be an integer (-1 for all faces or 0..=255)")))?;
+    if !(-1..=255).contains(&n) {
+        return Err(McpError::InvalidParams(format!(
+            "'{key}' out of range (expected -1 or 0..=255, got {n})"
+        )));
+    }
+    Ok(Some(n as i32))
 }
 
 fn parse_req_positive_i32_any(args: &Value, keys: &[&str]) -> Result<i32, McpError> {
@@ -5909,11 +5994,11 @@ fn all_tool_definitions_with_hints(destructive_hints: bool) -> Vec<ToolDefinitio
         // Phase 3: Vision / Viewport Capture
         ToolDefinition {
             name: "viewport_capture".into(),
-            description: "Non-blocking GPU readback of the rendered viewport (ColorRgb or linearized DepthNormalized) returned as an MCP PNG image + metadata.".into(),
+            description: "Non-blocking GPU readback of the rendered viewport (ColorRgb, coarse CPU bounding-sphere DepthApprox, or rendered DepthNormalized when supported) returned as an MCP PNG image + metadata.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "buffer_type": { "type": "string", "enum": ["ColorRgb", "DepthNormalized"], "default": "ColorRgb" },
+                    "buffer_type": { "type": "string", "enum": ["ColorRgb", "DepthApprox", "DepthNormalized"], "default": "ColorRgb" },
                     "include_ui": { "type": "boolean", "default": false },
                     "include_hud": { "type": "boolean", "default": false },
                     "max_width": { "type": "integer", "default": 1024 },
@@ -5927,13 +6012,13 @@ fn all_tool_definitions_with_hints(destructive_hints: bool) -> Vec<ToolDefinitio
         },
         ToolDefinition {
             name: "snapshot".into(),
-            description: "Capture rendered viewport image (COLOR or DEPTH) and return MCP image + saved PNG path and SHA256 (Legacy Viewer MCP compatible).".into(),
+            description: "Capture rendered viewport image (COLOR, coarse CPU DEPTH_APPROX, or rendered DEPTH when supported) and return MCP image + saved PNG path and SHA256 (Legacy Viewer MCP compatible).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "width": { "type": "integer", "default": 1280 },
                     "height": { "type": "integer", "default": 720 },
-                    "layer": { "type": "string", "enum": ["COLOR", "DEPTH"], "default": "COLOR" },
+                    "layer": { "type": "string", "enum": ["COLOR", "DEPTH_APPROX", "DEPTH"], "default": "COLOR" },
                     "show_ui": { "type": "boolean", "default": false },
                     "show_hud": { "type": "boolean", "default": false },
                     "label": { "type": "string", "default": "snapshot" }
@@ -8740,7 +8825,7 @@ mod tests {
         let lease_id = acq_json["lease"]["lease_id"].as_str().unwrap().to_owned();
 
         // Check lease event never leaks lease_id.
-        let (evs, _, _, _) = router.events.read_for_session("s1", Some(0), Some(&["lease".into()]), 10);
+        let (evs, _, _, _) = router.events.read_for_session("s1", Some(0), Some(&["lease".into()]), 10).unwrap();
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].event_type, "LeaseAcquired");
         assert!(!evs[0].to_json().to_string().contains(&lease_id));
@@ -9670,5 +9755,50 @@ mod tests {
 
         drop(router);
         let _ = responder.await;
+    }
+
+    #[tokio::test]
+    async fn viewport_capture_distinguishes_depth_approx_and_depth_normalized() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let router = McpRouter::new(tx, McpProfile::All).with_rate_limiter(Arc::new(RateLimiter::disabled()));
+
+        let responder = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(env) = rx.recv().await {
+                if let ViewerRequest::ViewportCapture { buffer_type, .. } = env.request {
+                    seen.push(buffer_type);
+                    let reply = match buffer_type {
+                        CaptureBufferType::DepthNormalized => Err(McpError::NotImplemented("depth not implemented".into())),
+                        other => Ok(ViewerResponse::FrameCaptured(crate::bridge::RawCapturedFrame {
+                            width: 4,
+                            height: 4,
+                            buffer_type: other,
+                            rgba_bytes: vec![128u8; 4 * 4 * 4],
+                            near_clip: 0.1,
+                            far_clip: 128.0,
+                            camera_position: [0.0; 3],
+                            camera_focus: [1.0, 0.0, 0.0],
+                            in_demo_mode: true,
+                        })),
+                    };
+                    let _ = env.reply_tx.send(reply);
+                }
+            }
+            seen
+        });
+
+        let approx = router
+            .call_tool("viewport_capture", json!({ "buffer_type": "DepthApprox", "label": "approx" }))
+            .await;
+        assert_ne!(approx["isError"], json!(true), "{approx}");
+
+        let norm = router
+            .call_tool("viewport_capture", json!({ "buffer_type": "DepthNormalized", "label": "norm" }))
+            .await;
+        assert_eq!(norm["isError"], json!(true), "{norm}");
+
+        drop(router);
+        let seen = responder.await.unwrap();
+        assert_eq!(seen, vec![CaptureBufferType::DepthApprox, CaptureBufferType::DepthNormalized]);
     }
 }
