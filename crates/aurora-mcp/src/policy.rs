@@ -821,9 +821,7 @@ fn get_i32_strict(map: &HashMap<String, Value>, key: &str) -> Result<Option<i32>
     let Some(val) = map.get(key) else {
         return Ok(None);
     };
-    let n = val
-        .as_i64()
-        .ok_or_else(|| format!("policy key '{key}' must be an integer"))?;
+    let n = val.as_i64().ok_or_else(|| format!("policy key '{key}' must be an integer"))?;
     let v = i32::try_from(n).map_err(|_| format!("policy key '{key}' ({n}) is out of i32 range"))?;
     Ok(Some(v))
 }
@@ -1082,10 +1080,7 @@ settings_allow = ["camera.fov", "draw_distance"]
                 "economy_pay_object",
                 &json!({ "amount": null, "amount_l$": 20, "target_local_id": null, "local_id": 77 })
             ),
-            Some(ApprovalReason::PayObject {
-                local_id: 77,
-                amount: 20
-            })
+            Some(ApprovalReason::PayObject { local_id: 77, amount: 20 })
         ));
         // object_take_or_derez gates delete/trash/return/take/derez (including default "take").
         for action in ["delete", "trash", "return", "take", "derez"] {

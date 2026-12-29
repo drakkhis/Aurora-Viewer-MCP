@@ -259,9 +259,7 @@ fn main() -> anyhow::Result<()> {
         unsafe {
             use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
             use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
-            use windows_sys::Win32::System::Console::{
-                AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
-            };
+            use windows_sys::Win32::System::Console::{AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
             let saved_out = GetStdHandle(STD_OUTPUT_HANDLE);
             let out_redirected = !saved_out.is_null() && saved_out != INVALID_HANDLE_VALUE && GetFileType(saved_out) != FILE_TYPE_UNKNOWN;
             let saved_err = GetStdHandle(STD_ERROR_HANDLE);

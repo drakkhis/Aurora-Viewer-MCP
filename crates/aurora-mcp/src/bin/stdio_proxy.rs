@@ -44,10 +44,7 @@ impl ActiveSockets {
     }
 
     fn unregister(&self, id: u64) {
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(sid, _)| *sid != id);
+        self.streams.lock().unwrap_or_else(|e| e.into_inner()).retain(|(sid, _)| *sid != id);
     }
 
     fn shutdown_all(&self) {
@@ -270,11 +267,7 @@ fn is_blocking_wait_request(parsed: &Value) -> bool {
         return false;
     };
     match name {
-        "wait_for_event"
-        | "human_ask"
-        | "lsl_listen_script_output"
-        | "capture_orbit"
-        | "object_copy_contents_to_inventory" => true,
+        "wait_for_event" | "human_ask" | "lsl_listen_script_output" | "capture_orbit" | "object_copy_contents_to_inventory" => true,
         "avatar_walk_to" | "nav_move_and_teleport" | "teleport_home" | "teleport_landmark" => params
             .get("arguments")
             .and_then(|a| a.get("wait"))
@@ -355,9 +348,9 @@ fn spawn_worker_pool(
                     Ok(Some(reply_body)) if !reply_body.trim().is_empty() => write_line(&stdout, reply_body.trim()),
                     Ok(_) => {}
                     Err(ForwardError::HttpStatus { status, body }) => {
-                        if let Some(out) = build_correlated_error_reply(&item.parsed, |_, req_id| {
-                            map_non_2xx_to_jsonrpc(req_id, status, &body)
-                        }) {
+                        if let Some(out) =
+                            build_correlated_error_reply(&item.parsed, |_, req_id| map_non_2xx_to_jsonrpc(req_id, status, &body))
+                        {
                             write_line(&stdout, &out);
                         }
                     }
@@ -408,12 +401,10 @@ fn main() {
         let push_sockets = Arc::clone(&sockets);
         let push_tracker = Arc::clone(&tracker);
         push_tracker.add_thread();
-        match std::thread::Builder::new()
-            .name("aurora-stdio-sse".into())
-            .spawn(move || {
-                run_sse_listener(addr, push_stdout, push_session, push_tokens, push_stop, push_sockets);
-                push_tracker.mark_done();
-            }) {
+        match std::thread::Builder::new().name("aurora-stdio-sse".into()).spawn(move || {
+            run_sse_listener(addr, push_stdout, push_session, push_tokens, push_stop, push_sockets);
+            push_tracker.mark_done();
+        }) {
             Ok(h) => Some(h),
             Err(_) => {
                 tracker.mark_done();

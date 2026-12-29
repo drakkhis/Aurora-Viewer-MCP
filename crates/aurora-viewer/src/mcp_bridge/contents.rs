@@ -794,9 +794,7 @@ impl App {
             } => self.add_item(p, inventory_item, running, replace, false, items, json!({}), now),
             ContentsOp::Notecard { name, body, replace } => {
                 if self.world.rlva.has("viewnote") {
-                    return Some(Err(McpError::PermissionDenied(
-                        "RLVa @viewnote prevents editing notecards".into(),
-                    )));
+                    return Some(Err(McpError::PermissionDenied("RLVa @viewnote prevents editing notecards".into())));
                 }
                 if self.world.rlva.has("showinv") {
                     return Some(Err(McpError::PermissionDenied(

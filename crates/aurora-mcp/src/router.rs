@@ -519,8 +519,7 @@ impl McpRouter {
                     return err_tool_result(&err);
                 }
                 let upload_cost = self.query_pending_upload_cost(eff_session, &args).await;
-                self.policy
-                    .requires_supervised_approval_with_upload_cost(name, &args, upload_cost)
+                self.policy.requires_supervised_approval_with_upload_cost(name, &args, upload_cost)
             } else {
                 self.policy.requires_supervised_approval(name, &args)
             };
@@ -760,7 +759,9 @@ impl McpRouter {
             }
 
             "capabilities_refresh" => {
-                let resp = self.send_to_viewer(session_id, None, ViewerRequest::CapabilitiesRefresh, 5000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, None, ViewerRequest::CapabilitiesRefresh, 5000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -1076,7 +1077,9 @@ impl McpRouter {
             }
 
             "avatar_movement_status" => {
-                let resp = self.send_to_viewer(session_id, None, ViewerRequest::NavMovementStatus, 5000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, None, ViewerRequest::NavMovementStatus, 5000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -1229,7 +1232,9 @@ impl McpRouter {
             "setting_get" => {
                 let group = args.get("group").and_then(Value::as_str).unwrap_or("Global").to_owned();
                 let key = req_str(args, "key")?;
-                let resp = self.send_to_viewer(session_id, None, ViewerRequest::SettingGet { group, key }, 5000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, None, ViewerRequest::SettingGet { group, key }, 5000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -1379,8 +1384,7 @@ impl McpRouter {
                     .send_to_viewer_leased(session_id, lease_id, ViewerRequest::CameraControl { command }, 5000)
                     .await?;
                 Ok(text_block(
-                    self.handle_camera_response(eff_lease.as_deref(), record_rollback, resp)
-                        .await,
+                    self.handle_camera_response(eff_lease.as_deref(), record_rollback, resp).await,
                 ))
             }
 
@@ -1491,7 +1495,11 @@ impl McpRouter {
                     .or_else(|| args.get("show_hud"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let (default_w, default_h) = if name == "snapshot" { (1280u32, 720u32) } else { (1024u32, 1024u32) };
+                let (default_w, default_h) = if name == "snapshot" {
+                    (1280u32, 720u32)
+                } else {
+                    (1024u32, 1024u32)
+                };
                 let max_w = parse_opt_u32_any(args, &["width", "max_width"])?.unwrap_or(default_w);
                 let max_h = parse_opt_u32_any(args, &["height", "max_height"])?.unwrap_or(default_h);
                 let label = args.get("label").and_then(Value::as_str).unwrap_or("viewport").to_owned();
@@ -1802,7 +1810,12 @@ impl McpRouter {
                     .and_then(Value::as_bool)
                     .ok_or_else(|| McpError::InvalidParams("accept: true or false is required".into()))?;
                 let resp = self
-                    .send_to_viewer(session_id, lease_id, ViewerRequest::InventoryOfferRespond { offer_id, accept }, 25_000)
+                    .send_to_viewer(
+                        session_id,
+                        lease_id,
+                        ViewerRequest::InventoryOfferRespond { offer_id, accept },
+                        25_000,
+                    )
                     .await?;
                 Ok(text_block(into_json(resp)))
             }
@@ -1902,7 +1915,9 @@ impl McpRouter {
             }
 
             "appearance_get_worn" => {
-                let resp = self.send_to_viewer(session_id, None, ViewerRequest::AppearanceGetWorn, 5000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, None, ViewerRequest::AppearanceGetWorn, 5000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -2037,7 +2052,9 @@ impl McpRouter {
 
             "prim_delete" => {
                 let local_ids = parse_u32_array(args, "local_ids")?;
-                let resp = self.send_to_viewer(session_id, lease_id, ViewerRequest::PrimDelete { local_ids }, 6000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, lease_id, ViewerRequest::PrimDelete { local_ids }, 6000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -2320,7 +2337,9 @@ impl McpRouter {
 
             "local_mesh_open" => {
                 let open = args.get("open").and_then(Value::as_bool).unwrap_or(true);
-                let resp = self.send_to_viewer(session_id, lease_id, ViewerRequest::LocalMeshOpen { open }, 5000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, lease_id, ViewerRequest::LocalMeshOpen { open }, 5000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -2427,7 +2446,12 @@ impl McpRouter {
                 let position = parse_vec3(args, "position")?;
                 let select = args.get("select").and_then(Value::as_bool).unwrap_or(false);
                 let resp = self
-                    .send_to_viewer(session_id, lease_id, ViewerRequest::InventoryRezObject { item_id, position, select }, 15_000)
+                    .send_to_viewer(
+                        session_id,
+                        lease_id,
+                        ViewerRequest::InventoryRezObject { item_id, position, select },
+                        15_000,
+                    )
                     .await?;
                 Ok(text_block(into_json(resp)))
             }
@@ -2497,7 +2521,9 @@ impl McpRouter {
 
             // ---- Phase 6: Suite 2 — Remaining 13 Legacy Viewer MCP Tools (43/43 Parity) ----
             "mesh_upload_open" => {
-                let resp = self.send_to_viewer(session_id, lease_id, ViewerRequest::MeshUploadOpen, 5000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, lease_id, ViewerRequest::MeshUploadOpen, 5000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -2507,7 +2533,9 @@ impl McpRouter {
             }
 
             "native_file_dialogs" => {
-                let resp = self.send_to_viewer(session_id, None, ViewerRequest::NativeFileDialogs, 5000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, None, ViewerRequest::NativeFileDialogs, 5000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -2543,7 +2571,9 @@ impl McpRouter {
 
             "ui_inspect" => {
                 let path = args.get("path").and_then(Value::as_str).unwrap_or("/main_view").to_owned();
-                let resp = self.send_to_viewer(session_id, None, ViewerRequest::UiInspect { path }, 5000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, None, ViewerRequest::UiInspect { path }, 5000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -2603,14 +2633,18 @@ impl McpRouter {
 
             "ui_get_value" => {
                 let path = req_str(args, "path")?;
-                let resp = self.send_to_viewer(session_id, None, ViewerRequest::UiGetValue { path }, 5000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, None, ViewerRequest::UiGetValue { path }, 5000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
             "ui_set_text" => {
                 let path = req_str(args, "path")?;
                 let text = req_str(args, "text")?;
-                let resp = self.send_to_viewer(session_id, lease_id, ViewerRequest::UiSetText { path, text }, 5000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, lease_id, ViewerRequest::UiSetText { path, text }, 5000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -2620,7 +2654,9 @@ impl McpRouter {
                     .get("value")
                     .cloned()
                     .ok_or_else(|| McpError::InvalidParams("missing 'value'".into()))?;
-                let resp = self.send_to_viewer(session_id, lease_id, ViewerRequest::UiSelect { path, value }, 5000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, lease_id, ViewerRequest::UiSelect { path, value }, 5000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -2656,13 +2692,17 @@ impl McpRouter {
 
             "ui_list_menus" => {
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("").to_owned();
-                let resp = self.send_to_viewer(session_id, None, ViewerRequest::UiListMenus { query }, 5000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, None, ViewerRequest::UiListMenus { query }, 5000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
             "ui_invoke_menu" => {
                 let name = req_str(args, "name")?;
-                let resp = self.send_to_viewer(session_id, lease_id, ViewerRequest::UiInvokeMenu { name }, 5000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, lease_id, ViewerRequest::UiInvokeMenu { name }, 5000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -2834,7 +2874,9 @@ impl McpRouter {
 
             "viewer_shutdown" => {
                 let lease_id = args.get("lease_id").and_then(Value::as_str).map(str::to_owned);
-                let resp = self.send_to_viewer(session_id, lease_id, ViewerRequest::ViewerShutdown, 5_000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, lease_id, ViewerRequest::ViewerShutdown, 5_000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -2904,7 +2946,12 @@ impl McpRouter {
                 let loop_anim = args.get("loop").and_then(Value::as_bool);
 
                 let resp = self
-                    .send_to_viewer(session_id, lease_id, ViewerRequest::AvatarAnimationPlay { animation, loop_anim }, 5_000)
+                    .send_to_viewer(
+                        session_id,
+                        lease_id,
+                        ViewerRequest::AvatarAnimationPlay { animation, loop_anim },
+                        5_000,
+                    )
                     .await?;
                 Ok(text_block(into_json(resp)))
             }
@@ -2925,12 +2972,16 @@ impl McpRouter {
             }
 
             "avatar_animations_list" => {
-                let resp = self.send_to_viewer(session_id, None, ViewerRequest::AvatarAnimationsList, 5_000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, None, ViewerRequest::AvatarAnimationsList, 5_000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
             "economy_get_balance" => {
-                let resp = self.send_to_viewer(session_id, None, ViewerRequest::EconomyGetBalance, 5_000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, None, ViewerRequest::EconomyGetBalance, 5_000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -2960,7 +3011,12 @@ impl McpRouter {
                 let flags = parse_opt_u32(args, "flags")?;
 
                 let resp = self
-                    .send_to_viewer(session_id, lease_id, ViewerRequest::ParcelSetProperties { name, description, flags }, 5_000)
+                    .send_to_viewer(
+                        session_id,
+                        lease_id,
+                        ViewerRequest::ParcelSetProperties { name, description, flags },
+                        5_000,
+                    )
                     .await?;
                 Ok(text_block(into_json(resp)))
             }
@@ -2976,7 +3032,12 @@ impl McpRouter {
                     .to_string();
 
                 let resp = self
-                    .send_to_viewer(session_id, lease_id, ViewerRequest::ParcelAccessListModify { action, list, avatar_uuid }, 5_000)
+                    .send_to_viewer(
+                        session_id,
+                        lease_id,
+                        ViewerRequest::ParcelAccessListModify { action, list, avatar_uuid },
+                        5_000,
+                    )
                     .await?;
                 Ok(text_block(into_json(resp)))
             }
@@ -3066,7 +3127,9 @@ impl McpRouter {
             "friends_list" => {
                 let online_only = args.get("online_only").and_then(Value::as_bool);
 
-                let resp = self.send_to_viewer(session_id, None, ViewerRequest::FriendsList { online_only }, 5_000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, None, ViewerRequest::FriendsList { online_only }, 5_000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -3082,7 +3145,12 @@ impl McpRouter {
 
                 let _rb_guard = self.rollback_mutation_lock.lock().await;
                 let (resp, eff_lease) = self
-                    .send_to_viewer_leased(session_id, lease_id, ViewerRequest::EnvironmentSetTime { preset, time_of_day }, 5_000)
+                    .send_to_viewer_leased(
+                        session_id,
+                        lease_id,
+                        ViewerRequest::EnvironmentSetTime { preset, time_of_day },
+                        5_000,
+                    )
                     .await?;
 
                 if let ViewerResponse::EnvironmentMutated {
@@ -3110,7 +3178,9 @@ impl McpRouter {
             }
 
             "voice_participants_list" => {
-                let resp = self.send_to_viewer(session_id, lease_id, ViewerRequest::VoiceParticipantsList, 5_000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, lease_id, ViewerRequest::VoiceParticipantsList, 5_000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -3270,7 +3340,9 @@ impl McpRouter {
             "region_info" => {
                 let x = parse_opt_finite_f32(args, "x")?;
                 let y = parse_opt_finite_f32(args, "y")?;
-                let resp = self.send_to_viewer(session_id, None, ViewerRequest::RegionInfo { x, y }, 5_000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, None, ViewerRequest::RegionInfo { x, y }, 5_000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -3499,7 +3571,9 @@ impl McpRouter {
             }
 
             "social_offers_list" => {
-                let resp = self.send_to_viewer(session_id, None, ViewerRequest::SocialOffersList, 5_000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, None, ViewerRequest::SocialOffersList, 5_000)
+                    .await?;
                 Ok(text_block(into_json(resp)))
             }
 
@@ -3511,7 +3585,12 @@ impl McpRouter {
                     .ok_or_else(|| McpError::InvalidParams("missing 'notification_id'".into()))?;
                 let accept = args.get("accept").and_then(Value::as_bool).unwrap_or(true);
                 let resp = self
-                    .send_to_viewer(session_id, lease_id, ViewerRequest::SocialOfferRespond { notification_id, accept }, 5_000)
+                    .send_to_viewer(
+                        session_id,
+                        lease_id,
+                        ViewerRequest::SocialOfferRespond { notification_id, accept },
+                        5_000,
+                    )
                     .await?;
                 Ok(text_block(into_json(resp)))
             }
@@ -3595,7 +3674,9 @@ impl McpRouter {
                 let wait_timeout = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(15_000).clamp(1000, 60_000);
                 let before_seq = self.events.last_seq();
                 let op_id = self.next_op_id();
-                let resp = self.send_to_viewer(session_id, lease_id, ViewerRequest::TeleportHome { op_id }, 10_000).await?;
+                let resp = self
+                    .send_to_viewer(session_id, lease_id, ViewerRequest::TeleportHome { op_id }, 10_000)
+                    .await?;
                 if wait {
                     return Ok(text_block(
                         self.finish_teleport_with_wait(None, [0.0, 0.0, 0.0], op_id, before_seq, wait_timeout)
@@ -4077,7 +4158,10 @@ impl McpRouter {
     }
 
     pub async fn capabilities_payload(&self, session_id: &str) -> Value {
-        let viewer = match self.send_to_viewer(session_id, None, ViewerRequest::CapabilitiesSummary, 2000).await {
+        let viewer = match self
+            .send_to_viewer(session_id, None, ViewerRequest::CapabilitiesSummary, 2000)
+            .await
+        {
             Ok(resp) => into_json(resp),
             Err(_) => json!({
                 "connected": false,
@@ -9995,11 +10079,7 @@ mod tests {
 
         // 1. Unleased caller cannot spam ApprovalQueue in Supervised mode.
         let unleased = router
-            .call_tool_in_session(
-                "sess-a",
-                "social_offer_respond",
-                json!({ "notification_id": 42, "accept": true }),
-            )
+            .call_tool_in_session("sess-a", "social_offer_respond", json!({ "notification_id": 42, "accept": true }))
             .await;
         assert_eq!(unleased["isError"], json!(true), "{unleased}");
         assert!(!router.approvals.has_pending(), "unleased caller must not enqueue approval");

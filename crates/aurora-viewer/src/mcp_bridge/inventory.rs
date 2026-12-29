@@ -114,9 +114,7 @@ impl App {
     /// inventory_delete: to the Trash (never purged), read back.
     pub(super) fn start_mcp_inventory_delete(&mut self, item_ids: Vec<Uuid>, reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>) {
         if self.world.rlva.has("showinv") {
-            let _ = reply_tx.send(Err(McpError::PermissionDenied(
-                "RLVa @showinv prevents accessing inventory".into(),
-            )));
+            let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
             return;
         }
         let inv = &self.world.inventory;
@@ -228,9 +226,7 @@ impl App {
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
         if self.world.rlva.has("showinv") {
-            let _ = reply_tx.send(Err(McpError::PermissionDenied(
-                "RLVa @showinv prevents accessing inventory".into(),
-            )));
+            let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
             return;
         }
         let parent = match self.resolve_target_folder(parent_id, parent_path.as_deref()) {
@@ -306,9 +302,7 @@ impl App {
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
         if self.world.rlva.has("showinv") {
-            let _ = reply_tx.send(Err(McpError::PermissionDenied(
-                "RLVa @showinv prevents accessing inventory".into(),
-            )));
+            let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
             return;
         }
         if let Some(id) = ids.iter().find(|id| self.mcp_bridge.is_inventory_item_reserved(id)) {
@@ -391,9 +385,7 @@ impl App {
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
         if self.world.rlva.has("showinv") {
-            let _ = reply_tx.send(Err(McpError::PermissionDenied(
-                "RLVa @showinv prevents accessing inventory".into(),
-            )));
+            let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
             return;
         }
         if self.mcp_bridge.is_inventory_item_reserved(&id) {

@@ -1350,7 +1350,8 @@ mod tests {
             Err(McpError::LeaseConflict { .. })
         ));
         assert_eq!(
-            mgr.verify_for_mutation("default", Some(&explicit.lease_id)).expect("explicit id ok"),
+            mgr.verify_for_mutation("default", Some(&explicit.lease_id))
+                .expect("explicit id ok"),
             explicit.lease_id
         );
     }

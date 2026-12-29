@@ -879,17 +879,9 @@ impl App {
         let is_estate_manager =
             region_info.is_some_and(|i| i.is_estate_manager || i.owner == self.world.agent_id) || self.world.god_level > 0;
         let is_region_owner = region_info.is_some_and(|i| i.owner == self.world.agent_id);
-        let region_owner_id = if hide_loc {
-            None
-        } else {
-            region_info.map(|i| i.owner.to_string())
-        };
+        let region_owner_id = if hide_loc { None } else { region_info.map(|i| i.owner.to_string()) };
         let pos = self.world.agent.position;
-        let pos_json = if hide_loc {
-            Value::Null
-        } else {
-            json!([pos.x, pos.y, pos.z])
-        };
+        let pos_json = if hide_loc { Value::Null } else { json!([pos.x, pos.y, pos.z]) };
         let rot = self.world.agent.body_rotation();
         let vel = self.world.agent.velocity;
         let (w, h) = renderer.map_or((0, 0), |r| r.size());
@@ -1006,11 +998,7 @@ impl App {
 
         // 3. Accepted IM / conference / group chat lines.
         for sess in &self.world.social.ims {
-            let prev_end = before
-                .im_ends
-                .iter()
-                .find(|(id, _)| *id == sess.other)
-                .map_or(0, |(_, end)| *end);
+            let prev_end = before.im_ends.iter().find(|(id, _)| *id == sess.other).map_or(0, |(_, end)| *end);
             let cur_first = sess.clock.first;
             let cur_end = cur_first + sess.lines.len() as u64;
             if cur_end <= prev_end {
@@ -3024,9 +3012,7 @@ impl App {
                     }
                 }
                 if !position.iter().all(|c| c.is_finite()) {
-                    let _ = reply_tx.send(Err(McpError::InvalidParams(
-                        "position must contain only finite numbers".into(),
-                    )));
+                    let _ = reply_tx.send(Err(McpError::InvalidParams("position must contain only finite numbers".into())));
                     return;
                 }
                 if !stop_distance.is_finite() || stop_distance <= 0.0 {
@@ -3044,9 +3030,8 @@ impl App {
                     self.mcp_finish_walk("interrupted");
                 }
                 let now = Instant::now();
-                let pilot =
-                    crate::autopilot::AutoPilot::start(self.world.agent.position, target, false, self.world.agent.flying, now)
-                        .with_stop_distance(stop_distance);
+                let pilot = crate::autopilot::AutoPilot::start(self.world.agent.position, target, false, self.world.agent.flying, now)
+                    .with_stop_distance(stop_distance);
                 let effective_stop_distance = pilot.stop_distance();
                 self.autopilot = Some(pilot);
                 self.mcp_bridge.mcp_walk = Some(McpWalk {
@@ -3201,9 +3186,7 @@ impl App {
             }
             ViewerRequest::CameraControl { command } => {
                 if self.world.rlva.camera_view_held() && !matches!(command, CameraCommand::FollowAvatar | CameraCommand::Release) {
-                    let _ = reply_tx.send(Err(McpError::PermissionDenied(
-                        "RLVa restricts moving the camera".into(),
-                    )));
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa restricts moving the camera".into())));
                     return;
                 }
                 let prev_action = RollbackAction::RestoreCamera {
@@ -3501,9 +3484,7 @@ impl App {
                 limit,
             } => {
                 if self.world.rlva.has("showinv") {
-                    let _ = reply_tx.send(Err(McpError::PermissionDenied(
-                        "RLVa @showinv prevents accessing inventory".into(),
-                    )));
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
                     return;
                 }
                 // a UUID, "/" for the root, or a path resolved name by name: an
@@ -3540,9 +3521,7 @@ impl App {
                 limit,
             } => {
                 if self.world.rlva.has("showinv") {
-                    let _ = reply_tx.send(Err(McpError::PermissionDenied(
-                        "RLVa @showinv prevents accessing inventory".into(),
-                    )));
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
                     return;
                 }
                 let folder_uuid = match folder_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3560,9 +3539,7 @@ impl App {
             }
             ViewerRequest::AppearanceGetWorn => {
                 if self.world.rlva.has("showinv") {
-                    let _ = reply_tx.send(Err(McpError::PermissionDenied(
-                        "RLVa @showinv prevents accessing inventory".into(),
-                    )));
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
                     return;
                 }
                 let worn = self.collect_worn_appearance();
@@ -3752,12 +3729,7 @@ impl App {
             }
             ViewerRequest::ApplyRollbacks { actions } => {
                 let restored = self.mcp_apply_rollbacks(actions);
-                if self
-                    .mcp_bridge
-                    .server_handle
-                    .as_ref()
-                    .is_some_and(|h| h.leases.status().is_none())
-                {
+                if self.mcp_bridge.server_handle.as_ref().is_some_and(|h| h.leases.status().is_none()) {
                     self.mcp_on_lease_ended();
                 }
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
@@ -4896,8 +4868,16 @@ impl App {
                 rgba_bytes: rgba,
                 near_clip: near,
                 far_clip: far,
-                camera_position: if hide_loc { [0.0, 0.0, 0.0] } else { [cam_pos.x, cam_pos.y, cam_pos.z] },
-                camera_focus: if hide_loc { [0.0, 0.0, 0.0] } else { [cam_target.x, cam_target.y, cam_target.z] },
+                camera_position: if hide_loc {
+                    [0.0, 0.0, 0.0]
+                } else {
+                    [cam_pos.x, cam_pos.y, cam_pos.z]
+                },
+                camera_focus: if hide_loc {
+                    [0.0, 0.0, 0.0]
+                } else {
+                    [cam_target.x, cam_target.y, cam_target.z]
+                },
                 in_demo_mode,
             };
             let _ = reply_tx.send(Ok(ViewerResponse::FrameCaptured(frame)));
@@ -7084,9 +7064,7 @@ impl App {
         renderer: Option<&mut Renderer>,
     ) {
         if self.world.rlva.has("showinv") {
-            let _ = reply_tx.send(Err(McpError::PermissionDenied(
-                "RLVa @showinv prevents accessing inventory".into(),
-            )));
+            let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
             return;
         }
         let Some(handle) = self.world.main_region else {
@@ -7098,9 +7076,7 @@ impl App {
             return;
         };
         if !position.iter().all(|c| c.is_finite()) {
-            let _ = reply_tx.send(Err(McpError::InvalidParams(
-                "position must contain only finite numbers".into(),
-            )));
+            let _ = reply_tx.send(Err(McpError::InvalidParams("position must contain only finite numbers".into())));
             return;
         }
         if self.mcp_bridge.is_inventory_item_reserved(&item.id) {
@@ -7618,9 +7594,7 @@ impl App {
             } else {
                 match &entry.source {
                     Some(crate::imports::Source::Mesh(draft)) => draft.quote.as_ref().map(|q| i64::from(q.cost)),
-                    Some(crate::imports::Source::Texture(_) | crate::imports::Source::Stored(_, _)) => {
-                        prices.texture.map(i64::from)
-                    }
+                    Some(crate::imports::Source::Texture(_) | crate::imports::Source::Stored(_, _)) => prices.texture.map(i64::from),
                     Some(crate::imports::Source::Sound(_)) => prices.sound.map(i64::from),
                     Some(crate::imports::Source::Animation { .. }) => prices.animation.map(i64::from),
                     _ => None,
@@ -8307,9 +8281,7 @@ impl App {
             return;
         };
         if face < -1 {
-            let _ = reply_tx.send(Err(McpError::InvalidParams(format!(
-                "face {face} out of range (-1 or >= 0)"
-            ))));
+            let _ = reply_tx.send(Err(McpError::InvalidParams(format!("face {face} out of range (-1 or >= 0)"))));
             return;
         }
         if !uv.iter().all(|c| c.is_finite()) || !st.iter().all(|c| c.is_finite()) {
@@ -8551,15 +8523,11 @@ impl App {
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
         if self.world.rlva.has("viewnote") {
-            let _ = reply_tx.send(Err(McpError::PermissionDenied(
-                "RLVa @viewnote prevents editing notecards".into(),
-            )));
+            let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @viewnote prevents editing notecards".into())));
             return;
         }
         if object_local_id.is_none() && self.world.rlva.has("showinv") {
-            let _ = reply_tx.send(Err(McpError::PermissionDenied(
-                "RLVa @showinv prevents accessing inventory".into(),
-            )));
+            let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
             return;
         }
         let encoded = match aurora_net::inventory::notecard::Notecard::default().encode(body) {

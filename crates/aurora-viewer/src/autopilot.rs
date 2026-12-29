@@ -1005,7 +1005,10 @@ mod tests {
     #[test]
     fn the_stop_distance_grows_with_the_distance() {
         let t = Instant::now();
-        assert_eq!(AutoPilot::start(Vec3::ZERO, Vec3::new(0.1, 0.0, 0.0), false, false, t).stop_distance, 0.5);
+        assert_eq!(
+            AutoPilot::start(Vec3::ZERO, Vec3::new(0.1, 0.0, 0.0), false, false, t).stop_distance,
+            0.5
+        );
         let far = AutoPilot::start(Vec3::ZERO, Vec3::new(16.0, 0.0, 0.0), false, false, t);
         assert!((far.stop_distance - 4.0).abs() < 1e-5);
     }

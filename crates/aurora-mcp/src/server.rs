@@ -1817,7 +1817,10 @@ mod tests {
 
         // Empty JSON-RPC batch `[]` must be rejected with 400 and -32600.
         let (empty_head, empty_body) = post_raw(addr, token.as_deref(), "application/json", b"[]").await;
-        assert!(empty_head.contains("400"), "expected 400 for empty batch, got {empty_head}: {empty_body}");
+        assert!(
+            empty_head.contains("400"),
+            "expected 400 for empty batch, got {empty_head}: {empty_body}"
+        );
         let empty_rpc: Value = serde_json::from_str(&empty_body).unwrap();
         assert_eq!(empty_rpc["error"]["code"], json!(-32600));
 
@@ -1827,9 +1830,7 @@ mod tests {
             .map(|t| format!("Authorization: Bearer {t}\r\n"))
             .unwrap_or_default();
         for bad_req in [
-            format!(
-                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: abc\r\n\r\n{{}}"
-            ),
+            format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: abc\r\n\r\n{{}}"),
             format!(
                 "POST /mcp HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
             ),

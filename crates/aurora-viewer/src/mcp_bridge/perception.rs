@@ -537,28 +537,28 @@ impl App {
                 if tested_slots.contains(&idx) || obj.full_id == self.world.agent_id {
                     continue;
                 }
-            let can_name = self.world.rlva_can_name(obj.full_id);
-            if include_avatars && !self.world.rlva.has("shownearby") {
-                let cap = best.as_ref().map_or(max_distance, |b| b.distance);
-                if let Some((dist, normal)) = obb_hit(&self.world, idx, obj, cap) {
-                    consider(
-                        &mut best,
-                        HitCandidate {
-                            distance: dist,
-                            hit_kind: "avatar",
-                            pos: origin + dir * dist,
-                            normal,
-                            local_id: Some(obj.key.local_id),
-                            object_uuid: None,
-                            avatar_uuid: if can_name { Some(obj.full_id) } else { None },
-                            name: Some(self.world.rlva_name_unless_hidden(obj.full_id)),
-                            face: None,
-                            uv: None,
-                            st: None,
-                        },
-                    );
+                let can_name = self.world.rlva_can_name(obj.full_id);
+                if include_avatars && !self.world.rlva.has("shownearby") {
+                    let cap = best.as_ref().map_or(max_distance, |b| b.distance);
+                    if let Some((dist, normal)) = obb_hit(&self.world, idx, obj, cap) {
+                        consider(
+                            &mut best,
+                            HitCandidate {
+                                distance: dist,
+                                hit_kind: "avatar",
+                                pos: origin + dir * dist,
+                                normal,
+                                local_id: Some(obj.key.local_id),
+                                object_uuid: None,
+                                avatar_uuid: if can_name { Some(obj.full_id) } else { None },
+                                name: Some(self.world.rlva_name_unless_hidden(obj.full_id)),
+                                face: None,
+                                uv: None,
+                                st: None,
+                            },
+                        );
+                    }
                 }
-            }
             }
         }
 
