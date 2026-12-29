@@ -604,6 +604,7 @@ impl McpRouter {
                     "ok": true,
                     "count": entries.len(),
                     "last_seq": last_seq,
+                    "dropped_records": self.audit.dropped_records(),
                     "entries": entries,
                 })))
             }
@@ -1316,16 +1317,17 @@ impl McpRouter {
                     .or_else(|| args.get("show_hud"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let (default_w, default_h) = if name == "snapshot" { (1280, 720) } else { (1024, 1024) };
                 let max_w = args
                     .get("width")
                     .or_else(|| args.get("max_width"))
                     .and_then(Value::as_u64)
-                    .unwrap_or(1024) as u32;
+                    .unwrap_or(default_w) as u32;
                 let max_h = args
                     .get("height")
                     .or_else(|| args.get("max_height"))
                     .and_then(Value::as_u64)
-                    .unwrap_or(1024) as u32;
+                    .unwrap_or(default_h) as u32;
                 let label = args.get("label").and_then(Value::as_str).unwrap_or("viewport").to_owned();
 
                 let resp = self
@@ -4377,6 +4379,31 @@ fn validate_dry_run_args(name: &str, args: &Value) -> Result<(), McpError> {
             args.get("volume")
                 .and_then(Value::as_f64)
                 .ok_or_else(|| McpError::InvalidParams("missing required number 'volume' [0.0..1.0]".into()))?;
+        }
+        "task_item_add" => {
+            parse_req_u32(args, "object_local_id")?;
+            parse_req_uuid(args, "inventory_item_id")?;
+        }
+        "task_item_remove" | "task_item_permissions" => {
+            parse_req_u32(args, "object_local_id")?;
+            parse_opt_uuid(args, "item_id")?;
+        }
+        "task_notecard_write" => {
+            parse_req_u32(args, "object_local_id")?;
+            req_str(args, "name")?;
+            req_str(args, "body")?;
+        }
+        "inventory_offer_respond" => {
+            args.get("offer_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| McpError::InvalidParams("offer_id (from inventory_offers) is required".into()))?;
+            args.get("accept")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| McpError::InvalidParams("accept: true or false is required".into()))?;
+        }
+        "give_inventory" => {
+            parse_req_uuid(args, "item_id")?;
+            parse_req_uuid(args, "to_avatar_key")?;
         }
         "voice_set_user_mute" => {
             req_str(args, "avatar_uuid")
@@ -7826,11 +7853,26 @@ fn output_schema_for(name: &str) -> Option<Value> {
         })),
         "control_release" | "viewer_control_release" => Some(json!({
             "type": "object",
-            "properties": {
-                "ok": { "type": "boolean" },
-                "restored_rollbacks": { "type": "integer" }
-            },
-            "required": ["ok", "restored_rollbacks"]
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "restored_rollbacks": { "type": "integer" }
+                    },
+                    "required": ["ok", "restored_rollbacks"]
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "dry_run": { "const": true },
+                        "tool": { "type": "string" },
+                        "validation": { "type": "object" }
+                    },
+                    "required": ["ok", "dry_run", "tool", "validation"]
+                }
+            ]
         })),
         "control_queue" => Some(json!({
             "type": "object",
@@ -7846,18 +7888,34 @@ fn output_schema_for(name: &str) -> Option<Value> {
                 "ok": { "type": "boolean" },
                 "count": { "type": "integer" },
                 "last_seq": { "type": "integer" },
+                "dropped_records": { "type": "integer" },
                 "entries": { "type": "array" }
             },
-            "required": ["ok", "count", "last_seq", "entries"]
+            "required": ["ok", "count", "last_seq", "dropped_records", "entries"]
         })),
         "events_subscribe" | "events_unsubscribe" => Some(json!({
             "type": "object",
-            "properties": {
-                "ok": { "type": "boolean" },
-                "session_id": { "type": "string" },
-                "subscribed": { "type": "array", "items": { "type": "string" } }
-            },
-            "required": ["ok", "subscribed"]
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "session_id": { "type": "string" },
+                        "subscribed": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["ok", "subscribed"]
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "dry_run": { "const": true },
+                        "tool": { "type": "string" },
+                        "validation": { "type": "object" }
+                    },
+                    "required": ["ok", "dry_run", "tool", "validation"]
+                }
+            ]
         })),
         "events_read" => Some(json!({
             "type": "object",
@@ -9378,5 +9436,58 @@ mod tests {
         drop(router);
         let seen = responder.await.unwrap();
         assert_eq!(seen, vec![CaptureBufferType::DepthApprox, CaptureBufferType::DepthNormalized]);
+    }
+
+    #[tokio::test]
+    async fn snapshot_default_dims_dry_run_validators_and_output_schemas_match() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let router = McpRouter::new(tx, McpProfile::All).with_rate_limiter(Arc::new(RateLimiter::disabled()));
+
+        let responder = tokio::spawn(async move {
+            let mut dims = Vec::new();
+            while let Some(env) = rx.recv().await {
+                if let ViewerRequest::ViewportCapture { max_dimensions, .. } = env.request {
+                    dims.push(max_dimensions);
+                    let _ = env.reply_tx.send(Ok(ViewerResponse::FrameCaptured(crate::bridge::RawCapturedFrame {
+                        width: 4,
+                        height: 4,
+                        buffer_type: CaptureBufferType::ColorRgb,
+                        rgba_bytes: vec![128u8; 4 * 4 * 4],
+                        near_clip: 0.1,
+                        far_clip: 128.0,
+                        camera_position: [0.0; 3],
+                        camera_focus: [1.0, 0.0, 0.0],
+                        in_demo_mode: true,
+                    })));
+                }
+            }
+            dims
+        });
+
+        let snap = router.call_tool("snapshot", json!({})).await;
+        assert_eq!(snap["isError"], json!(false), "{snap}");
+        let vc = router.call_tool("viewport_capture", json!({})).await;
+        assert_eq!(vc["isError"], json!(false), "{vc}");
+
+        // Dry-run validates task_item_add and inventory_offer_respond required params.
+        let bad_add = router.call_tool("task_item_add", json!({ "dry_run": true })).await;
+        assert_eq!(bad_add["isError"], json!(true), "{bad_add}");
+        let bad_offer = router
+            .call_tool("inventory_offer_respond", json!({ "dry_run": true, "offer_id": 1 }))
+            .await;
+        assert_eq!(bad_offer["isError"], json!(true), "{bad_offer}");
+
+        // Output schemas for control_release and events_subscribe accept dry-run responses.
+        for tool in ["control_release", "events_subscribe", "events_unsubscribe"] {
+            let schema = output_schema_for(tool).expect("output schema");
+            assert!(schema.get("oneOf").is_some(), "{tool} schema must allow dry_run shape");
+        }
+        let dry_rel = router.call_tool("control_release", json!({ "dry_run": true })).await;
+        assert_eq!(dry_rel["isError"], json!(false), "{dry_rel}");
+        assert_eq!(dry_rel["structuredContent"]["dry_run"], json!(true));
+
+        drop(router);
+        let dims = responder.await.unwrap();
+        assert_eq!(dims, vec![(1280, 720), (1024, 1024)]);
     }
 }

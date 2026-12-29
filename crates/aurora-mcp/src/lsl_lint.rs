@@ -556,7 +556,22 @@ fn tokenize_and_check_delimiters(source: &str, luau: bool, diags: &mut Vec<LintD
                     i += 1;
                     col += 1;
                     if i < len {
-                        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                        if luau && bytes[i] == b'z' {
+                            // Luau `\z` skips the escape and any following ASCII
+                            // whitespace, including line breaks.
+                            i += 1;
+                            col += 1;
+                            while i < len {
+                                match bytes[i] {
+                                    b'\n' | b'\r' => advance_nl(&mut i, &mut line, &mut col, bytes),
+                                    b' ' | b'\t' | 0x0B | 0x0C => {
+                                        i += 1;
+                                        col += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        } else if bytes[i] == b'\n' || bytes[i] == b'\r' {
                             advance_nl(&mut i, &mut line, &mut col, bytes);
                         } else {
                             i += 1;
@@ -1117,6 +1132,10 @@ default
             "luau",
         );
         assert!(if_expr.ok, "{:?}", if_expr.diagnostics);
+
+        // Luau `\z` skips arbitrary whitespace including newlines inside quoted strings.
+        let z_escape = lint_script("local msg = \"hello \\z\n    \tworld\"\nlocal single = 'a\\z\r\n  b'\n", "luau");
+        assert!(z_escape.ok, "{:?}", z_escape.diagnostics);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_AUDIT_ENTRIES: usize = 500;
@@ -62,6 +63,7 @@ pub struct AuditLog {
     state: Mutex<AuditState>,
     file_tx: Option<std::sync::mpsc::SyncSender<String>>,
     writer_thread: Option<std::thread::JoinHandle<()>>,
+    dropped_count: AtomicU64,
 }
 
 impl Default for AuditLog {
@@ -106,7 +108,14 @@ impl AuditLog {
             }),
             file_tx,
             writer_thread,
+            dropped_count: AtomicU64::new(0),
         }
+    }
+
+    /// Number of JSONL file records dropped because the background writer queue
+    /// was full or disconnected.
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_count.load(Ordering::Relaxed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -147,8 +156,12 @@ impl AuditLog {
         };
         if let Some(tx) = &self.file_tx
             && let Ok(line) = serde_json::to_string(&entry)
+            && let Err(err) = tx.try_send(line)
         {
-            let _ = tx.try_send(line);
+            let dropped = self.dropped_count.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped == 1 || dropped.is_power_of_two() || dropped.is_multiple_of(100) {
+                log::warn!("mcp audit writer dropped {dropped} JSONL record(s): {err}");
+            }
         }
         entry
     }
@@ -162,18 +175,25 @@ impl AuditLog {
         limit: usize,
     ) -> (Vec<AuditEntry>, u64) {
         let limit = limit.clamp(1, 200);
-        let min_seq = after.unwrap_or(0);
         let st = self.state.lock();
-        let matched: Vec<AuditEntry> = st
-            .entries
-            .iter()
-            .filter(|e| e.seq > min_seq)
-            .filter(|e| tool_filter.is_none_or(|t| e.tool.eq_ignore_ascii_case(t)))
-            .filter(|e| session_filter.is_none_or(|s| e.session_id == s))
-            .filter(|e| outcome_filter.is_none_or(|o| e.outcome.eq_ignore_ascii_case(o)))
-            .take(limit)
-            .cloned()
-            .collect();
+        let matches = |e: &&AuditEntry| {
+            tool_filter.is_none_or(|t| e.tool.eq_ignore_ascii_case(t))
+                && session_filter.is_none_or(|s| e.session_id == s)
+                && outcome_filter.is_none_or(|o| e.outcome.eq_ignore_ascii_case(o))
+        };
+        let matched: Vec<AuditEntry> = if let Some(min_seq) = after {
+            st.entries
+                .iter()
+                .filter(|e| e.seq > min_seq)
+                .filter(matches)
+                .take(limit)
+                .cloned()
+                .collect()
+        } else {
+            let mut newest: Vec<AuditEntry> = st.entries.iter().rev().filter(matches).take(limit).cloned().collect();
+            newest.reverse();
+            newest
+        };
         (matched, st.next_seq)
     }
 
@@ -532,7 +552,33 @@ mod tests {
         let (all_capped, total) = log.read(None, None, None, None, 200);
         assert_eq!(total, (MAX_AUDIT_ENTRIES + 28) as u64);
         assert_eq!(all_capped.len(), 200);
-        assert!(all_capped[0].seq > 20);
+        assert_eq!(all_capped.last().unwrap().seq, total, "after: None must return newest entries");
+        assert_eq!(all_capped.first().unwrap().seq, total - 199);
+
+        // Forward pagination with explicit `after` continues in ascending order.
+        let (paged, _) = log.read(Some(total - 205), None, None, None, 5);
+        assert_eq!(paged.len(), 5);
+        assert_eq!(paged[0].seq, total - 204);
+        assert_eq!(paged[4].seq, total - 200);
+    }
+
+    #[test]
+    fn audit_tracks_dropped_records_when_writer_queue_is_full() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<String>(1);
+        let log = AuditLog {
+            state: Mutex::new(AuditState {
+                next_seq: 0,
+                entries: VecDeque::with_capacity(MAX_AUDIT_ENTRIES),
+            }),
+            file_tx: Some(tx),
+            writer_thread: None,
+            dropped_count: AtomicU64::new(0),
+        };
+        log.record("s1", "prim_rez_new", &json!({}), true, false, "ok", 1, None);
+        assert_eq!(log.dropped_records(), 0);
+        log.record("s1", "prim_rez_new", &json!({}), true, false, "ok", 1, None);
+        log.record("s1", "prim_rez_new", &json!({}), true, false, "ok", 1, None);
+        assert_eq!(log.dropped_records(), 2);
     }
 
     #[test]
