@@ -191,8 +191,14 @@ impl App {
                         self.login_form.start_slurl = Some(location);
                     }
                     GridSwitch::Ask { login, name } => {
-                        log::info!("startup links: the link names another grid, asking before switching");
-                        self.external.grid_ask = Some(GridAsk { location, login, name });
+                        if crate::cli::get().headless {
+                            log::warn!(
+                                "startup links: refusing to switch login grid to '{login}' without interactive confirmation in headless mode (use --grid or --loginuri)"
+                            );
+                        } else {
+                            log::info!("startup links: the link names another grid, asking before switching");
+                            self.external.grid_ask = Some(GridAsk { location, login, name });
+                        }
                     }
                 }
             }

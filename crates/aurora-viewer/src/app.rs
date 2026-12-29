@@ -17224,9 +17224,7 @@ impl App {
             self.net.set_bandwidth(bandwidth_kbps(&self.settings));
             self.net.set_asset_connections(crate::net_adapters::mode(&self.settings));
         }
-        if let Some(el) = event_loop {
-            self.handle_actions(actions, el);
-        }
+        self.handle_actions(actions, event_loop);
         if self.vr_at_start && self.in_world() {
             // the scene around has a moment to arrive before the headset
             let since = *self.vr_world_since.get_or_insert_with(Instant::now);
@@ -18329,19 +18327,16 @@ impl App {
             if let Some(el) = event_loop {
                 if !self.recover_from_gpu_loss(el, safe) {
                     crate::crash::gpu_lost();
-                    self.close_while_gpu_stalled(el);
+                    self.close_while_gpu_stalled(Some(el));
                 }
             } else {
-                self.shutdown_headless(None);
+                crate::crash::gpu_lost();
+                self.close_while_gpu_stalled(None);
             }
             return false;
         }
         if std::mem::take(&mut self.gpu_stall.close) {
-            if let Some(el) = event_loop {
-                self.close_while_gpu_stalled(el);
-            } else {
-                self.shutdown_headless(None);
-            }
+            self.close_while_gpu_stalled(event_loop);
             return false;
         }
         // the VR runtime is closing (SteamVR quit) and ends the process soon
@@ -18364,10 +18359,14 @@ impl App {
                         self.note_state_at_loss(Instant::now());
                         crate::crash::gpu_lost();
                     }
-                    self.close_while_gpu_stalled(el);
+                    self.close_while_gpu_stalled(Some(el));
                 }
             } else {
-                self.shutdown_headless(None);
+                if aurora_render::loss_details().is_some() {
+                    self.note_state_at_loss(Instant::now());
+                    crate::crash::gpu_lost();
+                }
+                self.close_while_gpu_stalled(None);
             }
             return false;
         }
@@ -20195,13 +20194,17 @@ impl App {
         self.egui_ctx.copy_text(aurora_version::version().to_owned());
     }
 
-    fn handle_actions(&mut self, mut a: UiActions, event_loop: &ActiveEventLoop) {
+    fn handle_actions(&mut self, mut a: UiActions, event_loop: Option<&ActiveEventLoop>) {
         if let Some(action) = a.exit {
             self.confirm_exit(action);
             return;
         }
         if a.update_quit {
-            self.shutdown(event_loop);
+            if let Some(el) = event_loop {
+                self.shutdown(el);
+            } else {
+                self.shutdown_headless(None);
+            }
             return;
         }
         // a Use whose backup is written takes effect, and the forced safe
@@ -22463,7 +22466,10 @@ impl App {
         if self.demo {
             return;
         }
-        if self.frame_count <= 2 && crate::cli::get().autologin && self.login_form.auto_login.is_none() {
+        // Advance `--login <first> <last>` BEFORE `--autologin` so an explicit
+        // command-line account is never shadowed by the saved default account.
+        self.command_line_login();
+        if !self.login_form.busy && self.frame_count <= 2 && crate::cli::get().autologin && self.login_form.auto_login.is_none() {
             self.sync_remembered_password();
             let key = (self.settings.login_uri(), self.settings.username.trim().to_lowercase());
             self.login_form.editing = false;
@@ -22472,10 +22478,8 @@ impl App {
             self.login_form.auto_login = Some(key);
             self.login_form.auto_login_refused = false;
             self.sync_remembered_password();
+            self.command_line_login();
         }
-        // Advance `--login <first> <last>` independently of `--autologin` on
-        // headless login ticks, mirroring the windowed login UI.
-        self.command_line_login();
     }
 
     fn draw_ui(&mut self, ui: &mut egui::Ui, projector: &ui::hud::Projector, renderer: &Renderer) -> UiActions {
