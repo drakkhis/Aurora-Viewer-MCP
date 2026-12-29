@@ -12,7 +12,7 @@ pub(super) struct PendingLandmark {
     last_checked_gen: Option<u64>,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 impl App {

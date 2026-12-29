@@ -16,7 +16,7 @@ pub(super) struct PendingTrash {
     items: Vec<(Uuid, String)>,
     trash: Uuid,
     started: Instant,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 pub(super) struct PendingFolderCreate {
@@ -25,7 +25,7 @@ pub(super) struct PendingFolderCreate {
     name: String,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 pub(super) struct PendingInvMove {
@@ -33,7 +33,7 @@ pub(super) struct PendingInvMove {
     target: Uuid,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 pub(super) struct PendingInvRename {
@@ -42,7 +42,7 @@ pub(super) struct PendingInvRename {
     expected_desc: Option<String>,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 impl App {

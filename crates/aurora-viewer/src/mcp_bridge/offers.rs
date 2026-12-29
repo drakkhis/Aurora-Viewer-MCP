@@ -12,7 +12,7 @@ pub(super) struct PendingOffer {
     item: Uuid,
     name: String,
     started: Instant,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 impl App {

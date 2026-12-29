@@ -17007,7 +17007,7 @@ impl Backend {
             let mut cmds = self.interface_alone(surface_tex.texture(), ui);
             // (a capture gets what the window shows)
             let mut encoder = self.device.create_command_encoder(&Default::default());
-            let capture = (wanted == Some(Capture::Full))
+            let capture = matches!(wanted, Some(Capture::Full | Capture::Scene))
                 .then(|| self.encode_capture(&mut encoder, surface_tex.texture(), false))
                 .flatten();
             // (sl-ngx's presenter: the interface alone, as the real frame)

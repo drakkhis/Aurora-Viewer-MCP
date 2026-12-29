@@ -122,6 +122,7 @@ impl CofMutationQueue {
 
 /// Pending object rez transaction awaiting simulator `ObjectUpdate` confirmation.
 pub struct PendingRezTransaction {
+    pub region: aurora_net::RegionHandle,
     pub expected_pos: [f32; 3],
     pub name: Option<String>,
     pub known_local_ids: HashSet<u32>,
@@ -194,18 +195,20 @@ impl Drop for DepthCaptureSlot {
 #[derive(Default)]
 pub struct BuildTransactionManager {
     pub pending_rez: VecDeque<PendingRezTransaction>,
-    pub claimed_local_ids: HashSet<u32>,
+    pub claimed_local_ids: HashSet<(aurora_net::RegionHandle, u32)>,
 }
 
 impl BuildTransactionManager {
     pub fn register_rez(
         &mut self,
+        region: aurora_net::RegionHandle,
         expected_pos: [f32; 3],
         name: Option<String>,
         known_local_ids: HashSet<u32>,
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
         self.pending_rez.push_back(PendingRezTransaction {
+            region,
             expected_pos,
             name,
             known_local_ids,
@@ -214,18 +217,20 @@ impl BuildTransactionManager {
         });
     }
 
-    /// Checks whether a candidate object matches the oldest pending rez within `0.5m`.
+    /// Checks whether a candidate object matches the oldest pending rez within `0.5m`
+    /// in the same region.
     pub fn try_match_candidate(
         &mut self,
+        region: aurora_net::RegionHandle,
         local_id: u32,
         object_uuid: Uuid,
         pos: [f32; 3],
     ) -> Option<(Option<String>, oneshot::Sender<Result<ViewerResponse, McpError>>)> {
-        if self.claimed_local_ids.contains(&local_id) {
+        if self.claimed_local_ids.contains(&(region, local_id)) {
             return None;
         }
         let idx = self.pending_rez.iter().position(|tx| {
-            if tx.known_local_ids.contains(&local_id) {
+            if tx.region != region || tx.known_local_ids.contains(&local_id) {
                 return false;
             }
             let dx = tx.expected_pos[0] - pos[0];
@@ -236,7 +241,7 @@ impl BuildTransactionManager {
             xy_dist <= 0.5 && dz <= 2.5
         })?;
         let tx = self.pending_rez.remove(idx)?;
-        self.claimed_local_ids.insert(local_id);
+        self.claimed_local_ids.insert((region, local_id));
         if self.pending_rez.is_empty() {
             self.claimed_local_ids.clear();
         }
@@ -250,6 +255,7 @@ struct PendingCapture {
     include_ui: bool,
     include_hud: bool,
     dispatched_to_renderer: bool,
+    dispatched_at: Option<Instant>,
     reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
@@ -287,6 +293,7 @@ struct PendingScriptCompile {
 
 /// radar_scan_objects waiting for the names of objects in range.
 struct PendingRadar {
+    region: Option<aurora_net::RegionHandle>,
     max_radius_m: f32,
     root_only: bool,
     name_filter: Option<String>,
@@ -485,6 +492,9 @@ pub struct McpBridge {
     /// release and the lease's rollback end only this matching slot rather than
     /// a newer user-owned or agent-owned free camera.
     camera_free_slot: Option<u64>,
+    /// Last observed active lease id so even rollback-free lease releases or
+    /// inter-frame handoffs trigger `mcp_on_lease_ended`.
+    last_active_lease_id: Option<String>,
     /// MCP microphone transmission intent bound to the lease that started it,
     /// kept separate from pointer-held `mic_button_held` and human toggle
     /// `mic_on`, and cleared immediately when the lease ends or is taken back.
@@ -651,15 +661,26 @@ impl McpBridge {
         let queue: Option<(&'static str, usize)> = match req {
             ViewerRequest::ViewportCapture { .. } => Some(("viewport_capture", self.pending_captures.len())),
             ViewerRequest::RadarScanObjects { .. } => Some(("radar_scan_objects", self.pending_radar.len())),
+            ViewerRequest::AppearanceMutate { .. } => Some(("appearance_mutate", self.cof_queue.pending_len())),
             ViewerRequest::LslInspectObjectScripts { .. } => Some(("lsl_inspect_object_scripts", self.pending_script_inspects.len())),
             ViewerRequest::LslReadScript { .. } => Some(("lsl_read_script", self.pending_script_reads.len())),
             ViewerRequest::LslWriteAndCompile { .. } => Some((
                 "lsl_write_and_compile",
+                self.pending_script_creations
+                    .len()
+                    .max(self.pending_script_compiles.len())
+                    .max(self.pending_contents.len()),
+            )),
+            ViewerRequest::PrimSetParticles { .. } => Some((
+                "prim_set_particles",
                 self.pending_script_creations.len().max(self.pending_script_compiles.len()),
             )),
             ViewerRequest::NotecardWrite { .. } => Some((
                 "notecard_write",
-                self.pending_notecard_creates.len().max(self.pending_notecard_drops.len()),
+                self.pending_notecard_creates
+                    .len()
+                    .max(self.pending_notecard_saves.len())
+                    .max(self.pending_notecard_drops.len()),
             )),
             ViewerRequest::ObjectContents { .. }
             | ViewerRequest::ObjectCopyContents { .. }
@@ -682,7 +703,9 @@ impl McpBridge {
             ViewerRequest::InventoryCreateFolder { .. } => Some(("inventory_create_folder", self.pending_folder_creates.len())),
             ViewerRequest::InventoryMove { .. } => Some(("inventory_move", self.pending_inv_moves.len())),
             ViewerRequest::InventoryRename { .. } => Some(("inventory_rename", self.pending_inv_renames.len())),
-            ViewerRequest::PrimRezNew { .. } => Some(("prim_rez_new", self.build_tx_mgr.pending_rez.len())),
+            ViewerRequest::PrimRezNew { .. } | ViewerRequest::InventoryRezObject { .. } => {
+                Some(("prim_rez_new", self.build_tx_mgr.pending_rez.len()))
+            }
             ViewerRequest::ObjectTouch { .. } => Some(("object_touch", self.pending_object_releases.len())),
             ViewerRequest::PrimSetPhysicsProperties { .. } => Some(("prim_set_physics_properties", self.pending_physics_edits.len())),
             _ => None,
@@ -1104,8 +1127,7 @@ impl App {
                 self.mcp_bridge.push_event("region", "RegionRestartCancelled", json!({}));
             }
             NetEvent::Disconnected { reason, lost } => {
-                self.flush_mcp_object_releases();
-                self.mcp_bridge.clear_session_caches(false);
+                self.mcp_on_session_ended();
                 self.mcp_bridge.push_event(
                     "region",
                     "Disconnected",
@@ -1116,8 +1138,7 @@ impl App {
                 );
             }
             NetEvent::LoggedOut => {
-                self.flush_mcp_object_releases();
-                self.mcp_bridge.clear_session_caches(false);
+                self.mcp_on_session_ended();
                 self.mcp_bridge.push_event("region", "LoggedOut", json!({}));
             }
             NetEvent::Alert { message } => {
@@ -1433,10 +1454,19 @@ impl App {
         // Automatically expire timed-out leases and restore temporary viewer
         // overrides even when no further MCP requests arrive.
         if let Some(leases) = self.mcp_bridge.server_handle.as_ref().map(|h| h.leases.clone()) {
-            let (_expired, rollbacks) = leases.drain_expired_and_pending_rollbacks();
+            let (expired, rollbacks) = leases.drain_expired_and_pending_rollbacks();
             if !rollbacks.is_empty() {
                 self.mcp_apply_rollbacks(rollbacks);
             }
+            if expired {
+                self.mcp_on_lease_ended();
+                self.mcp_bridge.push_event("lease", "LeaseExpired", json!({}));
+            }
+            let current_lease_id = leases.status().map(|s| s.lease_id);
+            if self.mcp_bridge.last_active_lease_id.is_some() && self.mcp_bridge.last_active_lease_id != current_lease_id {
+                self.mcp_on_lease_ended();
+            }
+            self.mcp_bridge.last_active_lease_id = current_lease_id;
         }
         // Retry any environment rollback previously refused by an active RLVa @setenv lock.
         if !self.world.eep.rlva_locked
@@ -1476,6 +1506,41 @@ impl App {
     }
 
     fn progress_mcp_captures(&mut self, renderer: &mut Renderer) {
+        const CAPTURE_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+        // Drop non-dispatched requests whose caller already gave up.
+        while self
+            .mcp_bridge
+            .pending_captures
+            .front()
+            .is_some_and(|p| !p.dispatched_to_renderer && p.reply_tx.is_closed())
+        {
+            self.mcp_bridge.pending_captures.pop_front();
+        }
+
+        // Evict a dispatched capture whose caller disconnected or that timed out
+        // waiting on the renderer so capture flags never wedge subsequent captures.
+        if let Some(front) = self.mcp_bridge.pending_captures.front()
+            && front.dispatched_to_renderer
+            && (front.reply_tx.is_closed() || front.dispatched_at.is_some_and(|t| t.elapsed() >= CAPTURE_DISPATCH_TIMEOUT))
+            && let Some(evicted) = self.mcp_bridge.pending_captures.pop_front()
+        {
+            renderer.capture_request = false;
+            renderer.capture_scene = false;
+            if !evicted.reply_tx.is_closed() {
+                let _ = evicted.reply_tx.send(Err(McpError::Timeout(5_000)));
+            }
+        }
+
+        if !renderer.can_capture() {
+            while let Some(pending) = self.mcp_bridge.pending_captures.pop_front() {
+                let _ = pending.reply_tx.send(Err(McpError::Internal(
+                    "viewport_capture ColorRgb is unavailable: renderer cannot capture frames".into(),
+                )));
+            }
+            return;
+        }
+
         if renderer.capture_request
             || renderer.capture_scene
             || renderer.captured.is_some()
@@ -1493,6 +1558,7 @@ impl App {
             && !front.dispatched_to_renderer
         {
             front.dispatched_to_renderer = true;
+            front.dispatched_at = Some(Instant::now());
             if front.include_ui {
                 renderer.capture_request = true;
             } else {
@@ -1507,6 +1573,7 @@ impl App {
     pub(super) fn mcp_captures_gpu_lost(&mut self) {
         for pending in &mut self.mcp_bridge.pending_captures {
             pending.dispatched_to_renderer = false;
+            pending.dispatched_at = None;
         }
     }
 
@@ -1566,11 +1633,17 @@ impl App {
                         continue;
                     }
                     let pos = [o.position.x, o.position.y, o.position.z];
-                    if self.mcp_bridge.build_tx_mgr.claimed_local_ids.contains(&o.key.local_id) {
+                    if self
+                        .mcp_bridge
+                        .build_tx_mgr
+                        .claimed_local_ids
+                        .contains(&(o.key.region, o.key.local_id))
+                    {
                         continue;
                     }
                     let near_any = self.mcp_bridge.build_tx_mgr.pending_rez.iter().any(|tx| {
-                        !tx.known_local_ids.contains(&o.key.local_id)
+                        tx.region == o.key.region
+                            && !tx.known_local_ids.contains(&o.key.local_id)
                             && ((tx.expected_pos[0] - pos[0]).hypot(tx.expected_pos[1] - pos[1]) <= 0.5)
                             && (tx.expected_pos[2] - pos[2]).abs() <= 2.5
                     });
@@ -1591,7 +1664,11 @@ impl App {
                             continue;
                         }
                     }
-                    if let Some((name, reply_tx)) = self.mcp_bridge.build_tx_mgr.try_match_candidate(o.key.local_id, o.full_id, pos) {
+                    if let Some((name, reply_tx)) =
+                        self.mcp_bridge
+                            .build_tx_mgr
+                            .try_match_candidate(o.key.region, o.key.local_id, o.full_id, pos)
+                    {
                         matched.push((o.key.local_id, o.full_id, pos, o.key, name, reply_tx));
                         if self.mcp_bridge.build_tx_mgr.pending_rez.is_empty() {
                             break;
@@ -1683,6 +1760,15 @@ impl App {
         self.poll_mcp_offers();
         let scans = std::mem::take(&mut self.mcp_bridge.pending_radar);
         for scan in scans {
+            if scan.region != self.world.main_region {
+                let err = if self.world.main_region.is_none() {
+                    McpError::NotInWorld
+                } else {
+                    McpError::Internal("region changed while waiting for radar object names".into())
+                };
+                let _ = scan.reply_tx.send(Err(err));
+                continue;
+            }
             let all_named = scan
                 .missing_uuids
                 .iter()
@@ -1876,27 +1962,12 @@ impl App {
                     creation.wanted_name
                 ))));
             } else if let Some(&item_id) = candidates.first() {
-                self.mcp_bridge.claimed_script_ids.insert(item_id);
                 let request = Uuid::new_v4();
                 let target = ScriptTarget {
                     object: creation.object_uuid,
                     item: item_id,
                 };
-                self.mcp_bridge.pending_script_compiles.insert(
-                    request,
-                    PendingScriptCompile {
-                        local_id: creation.local_id,
-                        object_uuid: creation.object_uuid,
-                        item_id,
-                        script_name: creation.script_name,
-                        source_bytes: creation.source_bytes,
-                        source_sha256: creation.source_sha256,
-                        running: creation.running,
-                        started_at: now,
-                        reply_tx: creation.reply_tx,
-                    },
-                );
-                self.send(NetCommand::SaveScript {
+                if let Err(e) = self.mcp_send(NetCommand::SaveScript {
                     request,
                     target,
                     handle: creation.handle,
@@ -1906,7 +1977,25 @@ impl App {
                         experience: creation.experience,
                     },
                     source: creation.source_code,
-                });
+                }) {
+                    let _ = creation.reply_tx.send(Err(e));
+                } else {
+                    self.mcp_bridge.claimed_script_ids.insert(item_id);
+                    self.mcp_bridge.pending_script_compiles.insert(
+                        request,
+                        PendingScriptCompile {
+                            local_id: creation.local_id,
+                            object_uuid: creation.object_uuid,
+                            item_id,
+                            script_name: creation.script_name,
+                            source_bytes: creation.source_bytes,
+                            source_sha256: creation.source_sha256,
+                            running: creation.running,
+                            started_at: now,
+                            reply_tx: creation.reply_tx,
+                        },
+                    );
+                }
             } else if now.duration_since(creation.started_at) > Duration::from_secs(12) {
                 let _ = creation.reply_tx.send(Err(McpError::Timeout(12000)));
             } else {
@@ -2058,12 +2147,30 @@ impl App {
         self.mcp_bridge.pending_notecard_drops = remaining_notecard_drops;
 
         // 3. Expire timed-out script reads / compiles and notecard creates
-        self.mcp_bridge
+        let expired_script_reads: Vec<Uuid> = self
+            .mcp_bridge
             .pending_script_reads
-            .retain(|_, pending| now.duration_since(pending.started_at) <= Duration::from_secs(20));
-        self.mcp_bridge
+            .iter()
+            .filter(|(_, pending)| now.duration_since(pending.started_at) > Duration::from_secs(20))
+            .map(|(req, _)| *req)
+            .collect();
+        for req in expired_script_reads {
+            if let Some(expired) = self.mcp_bridge.pending_script_reads.remove(&req) {
+                let _ = expired.reply_tx.send(Err(McpError::Timeout(20_000)));
+            }
+        }
+        let expired_script_compiles: Vec<Uuid> = self
+            .mcp_bridge
             .pending_script_compiles
-            .retain(|_, pending| now.duration_since(pending.started_at) <= Duration::from_secs(20));
+            .iter()
+            .filter(|(_, pending)| now.duration_since(pending.started_at) > Duration::from_secs(20))
+            .map(|(req, _)| *req)
+            .collect();
+        for req in expired_script_compiles {
+            if let Some(expired) = self.mcp_bridge.pending_script_compiles.remove(&req) {
+                let _ = expired.reply_tx.send(Err(McpError::Timeout(20_000)));
+            }
+        }
         let expired_notecard_reqs: Vec<Uuid> = self
             .mcp_bridge
             .pending_notecard_creates
@@ -2537,6 +2644,21 @@ impl App {
         if reply_tx.is_closed() && !matches!(request, ViewerRequest::ApplyRollbacks { .. }) {
             return;
         }
+        if request.requires_lease()
+            && let Some(leases) = self.mcp_bridge.server_handle.as_ref().map(|h| &h.leases)
+        {
+            if leases.mode() == aurora_mcp::HumanMode::Hold {
+                let _ = reply_tx.send(Err(McpError::LeaseConflict {
+                    holder: "human".into(),
+                    remaining_secs: 0,
+                }));
+                return;
+            }
+            if !lease_id.as_deref().is_some_and(|id| leases.is_lease_active(id)) {
+                let _ = reply_tx.send(Err(McpError::NoActiveLease));
+                return;
+            }
+        }
         if let Err(err) = self.mcp_bridge.check_queue_capacity_for(&request) {
             let _ = reply_tx.send(Err(err));
             return;
@@ -2706,6 +2828,7 @@ impl App {
                     let _ = reply_tx.send(Ok(ViewerResponse::Json(json)));
                 } else {
                     self.mcp_bridge.pending_radar.push_back(PendingRadar {
+                        region: self.world.main_region,
                         max_radius_m,
                         root_only,
                         name_filter,
@@ -3265,7 +3388,20 @@ impl App {
                     // request handled between frames (about_to_wait) arrives
                     // without this frame's renderer, but the window has one:
                     // queue it, and the next frame takes the picture.
-                    if renderer.is_none() && self.gfx.is_none() && crate::cli::get().headless {
+                    if let Some(r) = renderer.as_deref()
+                        && !r.can_capture()
+                    {
+                        let _ = reply_tx.send(Err(McpError::Internal(
+                            "viewport_capture ColorRgb is unavailable: renderer cannot capture frames".into(),
+                        )));
+                    } else if renderer.is_none()
+                        && let Some(gfx) = self.gfx.as_ref()
+                        && !gfx.renderer.can_capture()
+                    {
+                        let _ = reply_tx.send(Err(McpError::Internal(
+                            "viewport_capture ColorRgb is unavailable: renderer cannot capture frames".into(),
+                        )));
+                    } else if renderer.is_none() && self.gfx.is_none() && crate::cli::get().headless {
                         let _ = reply_tx.send(Err(McpError::Internal(
                             "viewport_capture ColorRgb is unavailable in CPU --headless mode; restart with --offscreen-gpu".into(),
                         )));
@@ -3274,6 +3410,7 @@ impl App {
                             include_ui,
                             include_hud,
                             dispatched_to_renderer: false,
+                            dispatched_at: None,
                             reply_tx,
                         });
                     }
@@ -3371,13 +3508,17 @@ impl App {
                     let _ = reply_tx.send(Err(McpError::NotInWorld));
                     return;
                 };
-                let known_local_ids: HashSet<u32> = self.world.objects.iter().map(|(_, o)| o.key.local_id).collect();
+                let known_local_ids: HashSet<u32> = self
+                    .world
+                    .objects
+                    .iter()
+                    .filter(|(_, o)| o.key.region == handle)
+                    .map(|(_, o)| o.key.local_id)
+                    .collect();
                 let pos_vec = Vec3::from_array(position);
                 let rot_quat = Quat::from_array(rotation_quat);
                 let scale_vec = Vec3::from_array(scale);
                 let shape = crate::build::shapes::shapes()[0].raw();
-
-                self.mcp_bridge.build_tx_mgr.register_rez(position, name, known_local_ids, reply_tx);
 
                 let prim = NewPrim {
                     handle,
@@ -3395,7 +3536,13 @@ impl App {
                     rotation: rot_quat,
                     state: 0,
                 };
-                self.send(NetCommand::Build(BuildCmd::Add(Box::new(prim))));
+                if let Err(e) = self.mcp_send(NetCommand::Build(BuildCmd::Add(Box::new(prim)))) {
+                    let _ = reply_tx.send(Err(e));
+                    return;
+                }
+                self.mcp_bridge
+                    .build_tx_mgr
+                    .register_rez(handle, position, name, known_local_ids, reply_tx);
                 // Immediately check if synchronous DemoSim already added the prim
                 self.progress_mcp_state_machines(renderer.as_deref_mut());
             }
@@ -3526,6 +3673,14 @@ impl App {
             }
             ViewerRequest::ApplyRollbacks { actions } => {
                 let restored = self.mcp_apply_rollbacks(actions);
+                if self
+                    .mcp_bridge
+                    .server_handle
+                    .as_ref()
+                    .is_some_and(|h| h.leases.status().is_none())
+                {
+                    self.mcp_on_lease_ended();
+                }
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
                     "restored_count": restored,
                 }))));
@@ -5577,6 +5732,16 @@ impl App {
             object: object_uuid,
             item: item.item_id,
         };
+        if let Err(e) = self.mcp_send(NetCommand::LoadScript {
+            request,
+            target,
+            handle,
+            owner: item.owner_id,
+            asset: item.asset_id,
+        }) {
+            let _ = reply_tx.send(Err(e));
+            return;
+        }
         self.mcp_bridge.pending_script_reads.insert(
             request,
             PendingScriptRead {
@@ -5588,13 +5753,6 @@ impl App {
                 reply_tx,
             },
         );
-        self.send(NetCommand::LoadScript {
-            request,
-            target,
-            handle,
-            owner: item.owner_id,
-            asset: item.asset_id,
-        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5825,13 +5983,16 @@ impl App {
                 creation_date: now,
                 ..Default::default()
             };
-            self.send(NetCommand::Build(BuildCmd::RezScript {
+            if let Err(e) = self.mcp_send(NetCommand::Build(BuildCmd::RezScript {
                 handle,
                 local_id: object_local_id,
                 enabled: false,
                 group_id: self.world.groups.active,
                 item: Box::new(new_task_item),
-            }));
+            })) {
+                let _ = reply_tx.send(Err(e));
+                return;
+            }
             self.build.contents_changed(object_uuid);
             self.build.request_contents(&self.world, idx, true);
             self.flush_build();
@@ -5896,6 +6057,20 @@ impl App {
             object: object_uuid,
             item: resolved_item_id,
         };
+        if let Err(e) = self.mcp_send(NetCommand::SaveScript {
+            request,
+            target,
+            handle,
+            options: ScriptOptions {
+                compile,
+                running,
+                experience,
+            },
+            source: source_code,
+        }) {
+            let _ = reply_tx.send(Err(e));
+            return;
+        }
         self.mcp_bridge.pending_script_compiles.insert(
             request,
             PendingScriptCompile {
@@ -5910,17 +6085,6 @@ impl App {
                 reply_tx,
             },
         );
-        self.send(NetCommand::SaveScript {
-            request,
-            target,
-            handle,
-            options: ScriptOptions {
-                compile,
-                running,
-                experience,
-            },
-            source: source_code,
-        });
     }
 
     /// The open script prompts (script_prompts): llDialog, llTextBox and
@@ -6222,10 +6386,9 @@ impl App {
             }
             Some(crate::ui::agent_control::AgentControlAction::TakeBack) => {
                 let previous_owner = view.active.as_ref().map(|a| a.owner.clone());
-                self.mcp_bridge.voice_transmit_lease = None;
-                self.voice.set_transmit(self.talking());
                 let rollbacks = leases.human_take_back();
                 self.mcp_apply_rollbacks(rollbacks);
+                self.mcp_on_lease_ended();
                 events.publish(
                     "lease",
                     "LeaseTakenBack",
@@ -6235,10 +6398,9 @@ impl App {
             Some(crate::ui::agent_control::AgentControlAction::Mode(mode)) => {
                 if mode == aurora_mcp::HumanMode::Hold {
                     let previous_owner = view.active.as_ref().map(|a| a.owner.clone());
-                    self.mcp_bridge.voice_transmit_lease = None;
-                    self.voice.set_transmit(self.talking());
                     let rollbacks = leases.human_take_back();
                     self.mcp_apply_rollbacks(rollbacks);
+                    self.mcp_on_lease_ended();
                     if previous_owner.is_some() {
                         events.publish(
                             "lease",
@@ -6835,7 +6997,13 @@ impl App {
             ))));
             return;
         }
-        let known_local_ids: HashSet<u32> = self.world.objects.iter().map(|(_, o)| o.key.local_id).collect();
+        let known_local_ids: HashSet<u32> = self
+            .world
+            .objects
+            .iter()
+            .filter(|(_, o)| o.key.region == handle)
+            .map(|(_, o)| o.key.local_id)
+            .collect();
         let pos_vec = Vec3::from_array(position);
         let item_name = item.name.clone();
         let remove =
@@ -6848,11 +7016,7 @@ impl App {
             item.parent
         };
 
-        self.mcp_bridge
-            .build_tx_mgr
-            .register_rez(position, Some(item_name), known_local_ids, reply_tx);
-
-        self.send(NetCommand::Build(BuildCmd::RezInventory(Box::new(
+        if let Err(e) = self.mcp_send(NetCommand::Build(BuildCmd::RezInventory(Box::new(
             aurora_net::inventory::rez::RezInventory {
                 handle,
                 group: self.world.group_for_rez(self.settings.build.rez_under_land_group),
@@ -6866,7 +7030,13 @@ impl App {
                 from_task: Uuid::nil(),
                 notecard: None,
             },
-        ))));
+        )))) {
+            let _ = reply_tx.send(Err(e));
+            return;
+        }
+        self.mcp_bridge
+            .build_tx_mgr
+            .register_rez(handle, position, Some(item_name), known_local_ids, reply_tx);
         self.progress_mcp_state_machines(renderer);
     }
 
@@ -7811,14 +7981,172 @@ impl App {
     // ---- Phase 6: Suite 3 — In-World Object Interaction, Notecards & Particles ----
 
     pub(super) fn flush_mcp_object_releases(&mut self) {
+        self.flush_mcp_object_releases_with(|| McpError::NotInWorld);
+    }
+
+    fn flush_mcp_object_releases_with(&mut self, err: impl Fn() -> McpError) {
         while let Some(rel) = self.mcp_bridge.pending_object_releases.pop_front() {
             let _ = self.mcp_send(NetCommand::ObjectRelease {
                 handle: rel.handle,
                 local_id: rel.local_id,
                 surface: rel.surface,
             });
-            let _ = rel.reply_tx.send(Err(McpError::NotInWorld));
+            let _ = rel.reply_tx.send(Err(err()));
         }
+    }
+
+    /// Tears down active MCP control effects whenever a lease ends, expires,
+    /// is released, or is taken back / switched to `Hold`.
+    pub(super) fn mcp_on_lease_ended(&mut self) {
+        self.mcp_bridge.last_active_lease_id = None;
+        if let Some(walk) = self.mcp_bridge.mcp_walk.as_ref().filter(|w| w.outcome.is_none()) {
+            let target = walk.target;
+            if self.autopilot.as_ref().is_some_and(|ap| ap.target == target) {
+                self.stop_autopilot(false);
+            }
+            self.mcp_finish_walk("cancelled");
+        }
+        self.flush_mcp_object_releases_with(|| McpError::NoActiveLease);
+        if let Some(active) = self.mcp_bridge.cof_queue.active.take() {
+            let _ = active.reply_tx.send(Err(McpError::NoActiveLease));
+        }
+        while let Some(queued) = self.mcp_bridge.cof_queue.queue.pop_front() {
+            let _ = queued.reply_tx.send(Err(McpError::NoActiveLease));
+        }
+        if let Some(h) = self.mcp_bridge.server_handle.as_ref() {
+            h.approvals.clear();
+        }
+        self.mcp_bridge.voice_transmit_lease = None;
+        self.voice.set_transmit(self.talking());
+        self.voice.clear_mcp_mutes(|id| self.world.voice_blocked(id));
+    }
+
+    /// Idempotent session cleanup invoked on disconnect, logout, and `back_to_login`:
+    /// fails every in-flight world waiter with `NotInWorld` and clears per-session state.
+    pub(super) fn mcp_on_session_ended(&mut self) {
+        self.mcp_bridge.last_active_lease_id = None;
+        if let Some(walk) = self.mcp_bridge.mcp_walk.as_ref().filter(|w| w.outcome.is_none()) {
+            let target = walk.target;
+            if self.autopilot.as_ref().is_some_and(|ap| ap.target == target) {
+                self.stop_autopilot(false);
+            }
+            self.mcp_finish_walk("cancelled");
+        }
+        self.mcp_bridge.mcp_walk = None;
+        self.mcp_bridge.active_teleport_op = None;
+        self.flush_mcp_object_releases();
+
+        if let Some(active) = self.mcp_bridge.cof_queue.active.take() {
+            let _ = active.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(queued) = self.mcp_bridge.cof_queue.queue.pop_front() {
+            let _ = queued.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.build_tx_mgr.pending_rez.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        self.mcp_bridge.build_tx_mgr.claimed_local_ids.clear();
+        self.mcp_bridge.rez_probed_uuids.clear();
+
+        while let Some(p) = self.mcp_bridge.pending_script_inspects.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_script_creations.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        for (_, p) in self.mcp_bridge.pending_script_reads.drain() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        for (_, p) in self.mcp_bridge.pending_script_compiles.drain() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        self.mcp_bridge.claimed_script_ids.clear();
+
+        while let Some(p) = self.mcp_bridge.pending_contents.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        self.mcp_bridge.mcp_owned_copy_requests.clear();
+        self.mcp_bridge.early_copied_folders.clear();
+        self.mcp_bridge.mcp_owned_notecard_requests.clear();
+        self.mcp_bridge.early_notecard_saves.clear();
+        self.mcp_bridge.reserved_inventory_items.clear();
+
+        while let Some(p) = self.mcp_bridge.pending_takes.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        self.mcp_bridge.claimed_take_item_ids.clear();
+        while let Some(p) = self.mcp_bridge.pending_saves.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_trash.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_radar.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_offers.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_object_inspects.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_map_lookups.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_searches.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_profiles.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_media_info.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_landmarks.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        self.mcp_bridge.claimed_landmark_ids.clear();
+        while let Some(p) = self.mcp_bridge.pending_duplicates.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        self.mcp_bridge.claimed_duplicate_ids.clear();
+        while let Some(p) = self.mcp_bridge.pending_media_edits.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_folder_creates.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_inv_moves.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_inv_renames.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_physics_edits.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        for (_, p) in self.mcp_bridge.pending_notecard_creates.drain() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        for (_, p) in self.mcp_bridge.pending_notecard_saves.drain() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_notecard_drops.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+
+        self.mcp_bridge.clear_session_caches(false);
+        self.mcp_bridge.voice_transmit_lease = None;
+        self.voice.set_transmit(self.talking());
+        self.voice.clear_mcp_mutes(|id| self.world.voice_blocked(id));
+        self.mcp_bridge.mcp_poses.clear();
+        self.mcp_bridge.pre_lease_local_env = None;
+        self.mcp_bridge.pending_env_rollback = None;
+        self.mcp_bridge.session_lindens_spent = 0;
+        self.mcp_bridge.session_upload_spent = 0;
+        self.mcp_bridge.pending_upload_reservation = None;
+        self.mcp_bridge.last_health = None;
+        self.mcp_bridge.last_seen_notification_id = 0;
     }
 
     fn handle_mcp_object_touch(
@@ -8135,6 +8463,16 @@ impl App {
                 }
                 let request = Uuid::new_v4();
                 let bytes = encoded.len();
+                if let Err(e) = self.mcp_send(NetCommand::SaveTaskNotecard {
+                    request,
+                    handle,
+                    object: obj_uuid,
+                    item: item_uuid,
+                    data: encoded,
+                }) {
+                    let _ = reply_tx.send(Err(e));
+                    return;
+                }
                 self.mcp_bridge.pending_notecard_saves.insert(
                     request,
                     PendingNotecardSave {
@@ -8146,13 +8484,6 @@ impl App {
                         reply_tx,
                     },
                 );
-                self.send(NetCommand::SaveTaskNotecard {
-                    request,
-                    handle,
-                    object: obj_uuid,
-                    item: item_uuid,
-                    data: encoded,
-                });
                 return;
             }
 
@@ -8197,10 +8528,20 @@ impl App {
                 .unwrap_or_default();
             let request = Uuid::new_v4();
             let bytes = encoded.len();
+            if let Err(e) = self.mcp_send(NetCommand::CreateNotecardItem {
+                request,
+                parent,
+                name: note_name.clone(),
+                data: encoded,
+                permissions: None,
+            }) {
+                let _ = reply_tx.send(Err(e));
+                return;
+            }
             self.mcp_bridge.pending_notecard_creates.insert(
                 request,
                 PendingNotecardCreate {
-                    note_name: note_name.clone(),
+                    note_name,
                     bytes,
                     started_at: Instant::now(),
                     target_object: Some(PendingNotecardTaskTarget {
@@ -8211,13 +8552,6 @@ impl App {
                     reply_tx,
                 },
             );
-            self.send(NetCommand::CreateNotecardItem {
-                request,
-                parent,
-                name: note_name,
-                data: encoded,
-                permissions: None,
-            });
             return;
         }
 
@@ -8230,6 +8564,16 @@ impl App {
             }
             let request = Uuid::new_v4();
             let bytes = encoded.len();
+            if let Err(e) = self.mcp_send(NetCommand::SaveInventoryContent {
+                request,
+                item: item_uuid,
+                asset_type: 7, // LLAssetType::AT_NOTECARD
+                lua: false,
+                data: encoded,
+            }) {
+                let _ = reply_tx.send(Err(e));
+                return;
+            }
             self.mcp_bridge.pending_notecard_saves.insert(
                 request,
                 PendingNotecardSave {
@@ -8241,13 +8585,6 @@ impl App {
                     reply_tx,
                 },
             );
-            self.send(NetCommand::SaveInventoryContent {
-                request,
-                item: item_uuid,
-                asset_type: 7, // LLAssetType::AT_NOTECARD
-                lua: false,
-                data: encoded,
-            });
             return;
         }
 
@@ -8264,23 +8601,26 @@ impl App {
         };
         let request = Uuid::new_v4();
         let bytes = encoded.len();
+        if let Err(e) = self.mcp_send(NetCommand::CreateNotecardItem {
+            request,
+            parent,
+            name: note_name.clone(),
+            data: encoded,
+            permissions: None,
+        }) {
+            let _ = reply_tx.send(Err(e));
+            return;
+        }
         self.mcp_bridge.pending_notecard_creates.insert(
             request,
             PendingNotecardCreate {
-                note_name: note_name.clone(),
+                note_name,
                 bytes,
                 started_at: Instant::now(),
                 target_object: None,
                 reply_tx,
             },
         );
-        self.send(NetCommand::CreateNotecardItem {
-            request,
-            parent,
-            name: note_name,
-            data: encoded,
-            permissions: None,
-        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10041,15 +10381,18 @@ mod tests {
         let (tx, _rx) = oneshot::channel();
         let mut known = HashSet::new();
         known.insert(10);
+        let region: aurora_net::RegionHandle = 1;
 
-        mgr.register_rez([128.0, 128.0, 25.0], Some("MCP Cube".into()), known, tx);
+        mgr.register_rez(region, [128.0, 128.0, 25.0], Some("MCP Cube".into()), known, tx);
 
+        // Wrong region should never match
+        assert!(mgr.try_match_candidate(2, 12, Uuid::new_v4(), [128.1, 127.9, 25.0]).is_none());
         // Known local_id 10 should not match even at the exact position
-        assert!(mgr.try_match_candidate(10, Uuid::new_v4(), [128.0, 128.0, 25.0]).is_none());
+        assert!(mgr.try_match_candidate(region, 10, Uuid::new_v4(), [128.0, 128.0, 25.0]).is_none());
         // Far away new prim should not match
-        assert!(mgr.try_match_candidate(11, Uuid::new_v4(), [135.0, 128.0, 25.0]).is_none());
+        assert!(mgr.try_match_candidate(region, 11, Uuid::new_v4(), [135.0, 128.0, 25.0]).is_none());
         // Nearby new prim within 0.5m should match
-        let matched = mgr.try_match_candidate(12, Uuid::new_v4(), [128.1, 127.9, 25.0]);
+        let matched = mgr.try_match_candidate(region, 12, Uuid::new_v4(), [128.1, 127.9, 25.0]);
         assert!(matched.is_some());
         assert_eq!(matched.unwrap().0.as_deref(), Some("MCP Cube"));
     }
@@ -10569,6 +10912,7 @@ mod tests {
         for _ in 0..super::MAX_PENDING_PER_QUEUE {
             let (tx, _rx) = oneshot::channel();
             bridge.pending_radar.push_back(super::PendingRadar {
+                region: Some(1),
                 max_radius_m: 64.0,
                 root_only: true,
                 name_filter: None,
@@ -10586,17 +10930,18 @@ mod tests {
         let mut mgr = super::BuildTransactionManager::default();
         let (tx1, _rx1) = oneshot::channel();
         let (tx2, _rx2) = oneshot::channel();
-        mgr.register_rez([10.0, 20.0, 25.0], Some("A".into()), HashSet::new(), tx1);
-        mgr.register_rez([10.0, 20.0, 25.0], Some("B".into()), HashSet::new(), tx2);
+        let region: aurora_net::RegionHandle = 1;
+        mgr.register_rez(region, [10.0, 20.0, 25.0], Some("A".into()), HashSet::new(), tx1);
+        mgr.register_rez(region, [10.0, 20.0, 25.0], Some("B".into()), HashSet::new(), tx2);
 
-        let first = mgr.try_match_candidate(101, Uuid::new_v4(), [10.0, 20.0, 25.0]);
+        let first = mgr.try_match_candidate(region, 101, Uuid::new_v4(), [10.0, 20.0, 25.0]);
         assert!(first.is_some());
         assert_eq!(first.unwrap().0.as_deref(), Some("A"));
 
         // Same local_id must NOT satisfy the second overlapping rez request.
-        assert!(mgr.try_match_candidate(101, Uuid::new_v4(), [10.0, 20.0, 25.0]).is_none());
+        assert!(mgr.try_match_candidate(region, 101, Uuid::new_v4(), [10.0, 20.0, 25.0]).is_none());
 
-        let second = mgr.try_match_candidate(102, Uuid::new_v4(), [10.0, 20.0, 25.0]);
+        let second = mgr.try_match_candidate(region, 102, Uuid::new_v4(), [10.0, 20.0, 25.0]);
         assert!(second.is_some());
         assert_eq!(second.unwrap().0.as_deref(), Some("B"));
         assert!(mgr.claimed_local_ids.is_empty(), "claims clear once pending_rez drains");
@@ -10646,6 +10991,7 @@ mod tests {
             include_ui: false,
             include_hud: false,
             dispatched_to_renderer: false,
+            dispatched_at: None,
             reply_tx: tx,
         });
         assert_eq!(bridge.mcp_capture_hud_override(), None);

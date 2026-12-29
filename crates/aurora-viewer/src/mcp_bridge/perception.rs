@@ -16,7 +16,7 @@ pub(super) struct PendingObjectInspect {
     need_media: bool,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 /// World-map region lookup awaiting `MapBlocks` arrival.
@@ -25,7 +25,7 @@ pub(super) struct PendingMapLookup {
     coords: Option<(u16, u16)>,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 /// People/Places directory search or UUID-to-name resolution awaiting reply.
@@ -36,7 +36,7 @@ pub(super) struct PendingSearch {
     resolve_uuids: Vec<Uuid>,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 /// Resolves an object's world-space `(position, rotation)` by walking any
@@ -74,7 +74,7 @@ pub(super) struct PendingProfile {
     refresh: bool,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 /// Prim/parcel media info request awaiting `ObjectMedia` fetch.
@@ -83,7 +83,7 @@ pub(super) struct PendingMediaInfo {
     object_uuid: Option<Uuid>,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 /// Pure oriented-bounding-box ray intersection helper `(distance, world_normal)`.

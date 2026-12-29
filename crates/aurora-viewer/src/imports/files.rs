@@ -1318,19 +1318,6 @@ impl Imports {
             self.load_files(jobs, ctx, options, choice, false, Selection::Paths(vec![path]), None);
         }
     }
-    /// Loads explicit file `paths` on the background job pool without opening a native file dialog.
-    /// Returns `false` if another file load or native picker is already in flight.
-    pub(crate) fn load_paths(
-        &mut self,
-        jobs: &crate::scene::jobs::Jobs,
-        ctx: &egui::Context,
-        options: import_texture::Options,
-        choice: Choice,
-        local: bool,
-        paths: Vec<PathBuf>,
-    ) -> bool {
-        self.load_files(jobs, ctx, options, choice, local, Selection::Paths(paths), None)
-    }
     /// Loads explicit file `paths` on the background job pool while confining all
     /// primary and secondary file reads (glTF buffers/images, COLLADA `<init_from>`,
     /// and companion `_LOD*`/`_PHYS` files) to `allowed_roots` without following symlinks.

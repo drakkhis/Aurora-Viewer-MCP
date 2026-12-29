@@ -4583,6 +4583,7 @@ impl App {
     }
 
     fn back_to_login(&mut self, error: Option<String>) {
+        self.mcp_on_session_ended();
         self.command_search.close();
         self.vf_end_session();
         self.director.session_ended();

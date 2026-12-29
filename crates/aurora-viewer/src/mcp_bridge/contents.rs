@@ -169,7 +169,7 @@ pub(super) struct PendingContents {
     local_id: u32,
     started: Instant,
     stage: Stage,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 impl McpBridge {

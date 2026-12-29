@@ -23,7 +23,7 @@ pub(super) struct PendingDuplicate {
     last_polled: Option<Instant>,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 pub(super) struct PendingMediaEdit {
@@ -35,7 +35,7 @@ pub(super) struct PendingMediaEdit {
     spec: Value,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 #[derive(Debug, Clone)]
