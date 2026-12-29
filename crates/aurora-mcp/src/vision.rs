@@ -298,10 +298,20 @@ const MAX_COMPARE_PIXELS: u64 = 16 * 1024 * 1024;
 /// Maximum total decoded RGBA working-set budget (reference + observed + diff = 3 RGBA images).
 const MAX_COMPARE_WORKING_BYTES: u64 = 256 * 1024 * 1024;
 
-fn check_compare_image_dimensions(bytes: &[u8], display_path: &str) -> Result<(u32, u32), McpError> {
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| McpError::InvalidParams(format!("cannot detect image format for '{display_path}': {e}")))?;
+fn is_tga_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("tga"))
+}
+
+fn check_compare_image_dimensions(bytes: &[u8], path: &std::path::Path, display_path: &str) -> Result<(u32, u32), McpError> {
+    let reader = if is_tga_path(path) {
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Tga)
+    } else {
+        image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| McpError::InvalidParams(format!("cannot detect image format for '{display_path}': {e}")))?
+    };
     let (w, h) = reader
         .into_dimensions()
         .map_err(|e| McpError::InvalidParams(format!("cannot read image dimensions for '{display_path}': {e}")))?;
@@ -327,28 +337,35 @@ fn check_compare_image_dimensions(bytes: &[u8], display_path: &str) -> Result<(u
     Ok((w, h))
 }
 
+fn decode_compare_image(bytes: &[u8], path: &std::path::Path, role: &str, display_path: &str) -> Result<RgbaImage, McpError> {
+    let img = if is_tga_path(path) {
+        image::load_from_memory_with_format(bytes, image::ImageFormat::Tga)
+    } else {
+        image::load_from_memory(bytes)
+    };
+    img.map(|i| i.to_rgba8())
+        .map_err(|e| McpError::InvalidParams(format!("cannot open {role} '{display_path}': {e}")))
+}
+
 /// Compare two images on disk (`image_compare`), computing RMSE, MAE, max channel
 /// difference, changed pixel percentage, and writing a visual diff PNG.
 pub fn compare_images(reference_path: &str, observed_path: &str) -> Result<Value, McpError> {
     // Read each confined image ONCE via an O_NOFOLLOW regular-file handle so
     // header dimension checks and decoding inspect identical bytes with no TOCTOU.
-    let (_, ref_bytes) =
+    let (ref_canon, ref_bytes) =
         crate::asset_inspect::read_validated_local_file(reference_path, ALLOWED_IMAGE_EXTENSIONS, MAX_COMPARE_IMAGE_BYTES)?;
-    let (_, obs_bytes) = crate::asset_inspect::read_validated_local_file(observed_path, ALLOWED_IMAGE_EXTENSIONS, MAX_COMPARE_IMAGE_BYTES)?;
-    let ref_dims = check_compare_image_dimensions(&ref_bytes, reference_path)?;
-    let obs_dims = check_compare_image_dimensions(&obs_bytes, observed_path)?;
+    let (obs_canon, obs_bytes) =
+        crate::asset_inspect::read_validated_local_file(observed_path, ALLOWED_IMAGE_EXTENSIONS, MAX_COMPARE_IMAGE_BYTES)?;
+    let ref_dims = check_compare_image_dimensions(&ref_bytes, &ref_canon, reference_path)?;
+    let obs_dims = check_compare_image_dimensions(&obs_bytes, &obs_canon, observed_path)?;
     if ref_dims != obs_dims {
         return Err(McpError::InvalidParams(format!(
             "image dimensions differ: reference is {}x{}, observed is {}x{}",
             ref_dims.0, ref_dims.1, obs_dims.0, obs_dims.1
         )));
     }
-    let ref_img = image::load_from_memory(&ref_bytes)
-        .map_err(|e| McpError::InvalidParams(format!("cannot open reference '{reference_path}': {e}")))?
-        .to_rgba8();
-    let obs_img = image::load_from_memory(&obs_bytes)
-        .map_err(|e| McpError::InvalidParams(format!("cannot open observed '{observed_path}': {e}")))?
-        .to_rgba8();
+    let ref_img = decode_compare_image(&ref_bytes, &ref_canon, "reference", reference_path)?;
+    let obs_img = decode_compare_image(&obs_bytes, &obs_canon, "observed", observed_path)?;
 
     if ref_img.dimensions() != obs_img.dimensions() {
         return Err(McpError::InvalidParams(format!(

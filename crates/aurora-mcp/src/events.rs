@@ -386,9 +386,19 @@ impl EventBus {
         let last_seq = st.next_seq;
         // Create session state before advancing the read cursor so fresh
         // sessions persist their cursor across consecutive cursor-less reads.
+        // If a cursor or explicit `after` is ahead of `last_seq` (viewer restart /
+        // sequence regression), reset to 0 so fresh events are not missed.
         let (used_after, session_sources) = {
             let sub = Self::ensure_session_mut(&mut st, session_id, now, 0)?;
-            (after.unwrap_or(sub.cursor), sub.sources.clone())
+            if sub.cursor > last_seq {
+                sub.cursor = 0;
+            }
+            let eff_after = match after {
+                Some(a) if a > last_seq => 0,
+                Some(a) => a,
+                None => sub.cursor,
+            };
+            (eff_after, sub.sources.clone())
         };
         let override_norm: Option<Vec<String>> = sources_override
             .filter(|s| !s.is_empty())
@@ -455,6 +465,14 @@ impl EventBus {
         let explicit_allowed = explicit_sources.map(|list| sources_match_list(list, source));
         let norm = explicit_allowed.is_none().then(|| normalize_source(source));
         let st = self.state.lock();
+        if session_id != "default"
+            && st
+                .terminated_sessions
+                .get(session_id)
+                .is_some_and(|at| Instant::now().duration_since(*at) < SESSION_IDLE_TTL)
+        {
+            return (false, Vec::new());
+        }
         let Some(sub) = st.sessions.get(session_id) else {
             return (explicit_allowed.unwrap_or(false), Vec::new());
         };

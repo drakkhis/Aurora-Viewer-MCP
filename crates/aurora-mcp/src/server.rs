@@ -373,7 +373,9 @@ async fn handle_http_connection(
         let method = parts[0].to_ascii_uppercase();
         let path = parts[1].to_owned();
 
-        let mut content_length = 0usize;
+        let mut content_length: Option<usize> = None;
+        let mut invalid_content_length = false;
+        let mut has_transfer_encoding = false;
         let mut wants_sse = false;
         let mut client_keep_alive = false;
         let mut host_header: Option<String> = None;
@@ -421,7 +423,22 @@ async fn handle_http_connection(
                 let k = k.trim().to_ascii_lowercase();
                 let v = v.trim();
                 if k == "content-length" {
-                    content_length = v.parse::<usize>().unwrap_or(0);
+                    if !v.is_empty()
+                        && v.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(parsed) = v.parse::<usize>()
+                    {
+                        if let Some(prev) = content_length
+                            && prev != parsed
+                        {
+                            invalid_content_length = true;
+                        } else {
+                            content_length = Some(parsed);
+                        }
+                    } else {
+                        invalid_content_length = true;
+                    }
+                } else if k == "transfer-encoding" {
+                    has_transfer_encoding = true;
                 } else if k == "accept" && v.contains("text/event-stream") {
                     wants_sse = true;
                 } else if k == "connection" {
@@ -506,6 +523,16 @@ async fn handle_http_connection(
                 false,
             )
             .await?;
+            return Ok(());
+        }
+
+        if invalid_content_length || has_transfer_encoding {
+            let msg: &[u8] = if has_transfer_encoding {
+                b"{\"error\":\"Transfer-Encoding is not supported; send explicit Content-Length\"}"
+            } else {
+                b"{\"error\":\"malformed or conflicting Content-Length header\"}"
+            };
+            write_http_response(reader.get_mut(), "400 Bad Request", "application/json", msg, false).await?;
             return Ok(());
         }
 
@@ -668,6 +695,9 @@ async fn handle_http_connection(
             let mut min_live_seq = last_event_id.unwrap_or(live_seq);
             if let Some(after_seq) = last_event_id {
                 for ev in router.events.replay_after(after_seq, crate::events::MAX_EVENTS_BUFFER) {
+                    if router.events.is_session_terminated(&eff_session) {
+                        return Ok(());
+                    }
                     min_live_seq = min_live_seq.max(ev.seq);
                     if !emit_sse_event(&mut wr, &router, &eff_session, explicit_sources.as_deref(), &ev).await {
                         return Ok(());
@@ -681,6 +711,9 @@ async fn handle_http_connection(
             let mut peer_buf = [0u8; 64];
 
             loop {
+                if router.events.is_session_terminated(&eff_session) {
+                    break;
+                }
                 tokio::select! {
                     read_res = rd.read(&mut peer_buf) => {
                         match read_res {
@@ -689,6 +722,9 @@ async fn handle_http_connection(
                         }
                     }
                     _ = heartbeat.tick() => {
+                        if router.events.is_session_terminated(&eff_session) {
+                            break;
+                        }
                         router.events.touch_session(&eff_session);
                         if !write_sse_bytes(&mut wr, b": ping\n\n").await {
                             break;
@@ -707,6 +743,9 @@ async fn handle_http_connection(
                     }
                     recv_res = rx.recv() => match recv_res {
                         Ok(ev) => {
+                            if router.events.is_session_terminated(&eff_session) {
+                                break;
+                            }
                             if ev.seq <= min_live_seq {
                                 continue;
                             }
@@ -717,6 +756,9 @@ async fn handle_http_connection(
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             for ev in router.events.replay_after(min_live_seq, crate::events::MAX_EVENTS_BUFFER) {
+                                if router.events.is_session_terminated(&eff_session) {
+                                    return Ok(());
+                                }
                                 if ev.seq <= min_live_seq {
                                     continue;
                                 }
@@ -747,6 +789,7 @@ async fn handle_http_connection(
                 .await?;
                 return Ok(());
             }
+            let content_length = content_length.unwrap_or(0);
             if content_length > MAX_HTTP_BODY_BYTES {
                 write_http_response(
                     reader.get_mut(),
@@ -775,6 +818,14 @@ async fn handle_http_connection(
                     return Ok(());
                 }
             };
+
+            if let Value::Array(batch) = &parsed
+                && batch.is_empty()
+            {
+                let err_body = serde_json::to_vec(&jsonrpc_error(Value::Null, -32600, "empty JSON-RPC batch")).unwrap_or_default();
+                write_http_response(reader.get_mut(), "400 Bad Request", "application/json", &err_body, false).await?;
+                return Ok(());
+            }
 
             if let Value::Array(batch) = &parsed
                 && batch.len() > MAX_BATCH_SIZE
@@ -1763,5 +1814,32 @@ mod tests {
         let ping = serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })).unwrap();
         let (head, body) = post_raw_with_headers(addr, token.as_deref(), Some("bad session!"), "application/json", &ping).await;
         assert!(head.contains("400"), "expected 400 Bad Request, got {head}: {body}");
+
+        // Empty JSON-RPC batch `[]` must be rejected with 400 and -32600.
+        let (empty_head, empty_body) = post_raw(addr, token.as_deref(), "application/json", b"[]").await;
+        assert!(empty_head.contains("400"), "expected 400 for empty batch, got {empty_head}: {empty_body}");
+        let empty_rpc: Value = serde_json::from_str(&empty_body).unwrap();
+        assert_eq!(empty_rpc["error"]["code"], json!(-32600));
+
+        // Malformed Content-Length and Transfer-Encoding must be rejected with 400.
+        let auth = token
+            .as_deref()
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        for bad_req in [
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: abc\r\n\r\n{{}}"
+            ),
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            ),
+        ] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(bad_req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut resp)).await;
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 400"), "expected 400, got: {text}");
+        }
     }
 }

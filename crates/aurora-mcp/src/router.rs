@@ -432,6 +432,45 @@ impl McpRouter {
         let audit_all = self.audit_all;
 
         if is_dry_run && is_mutating {
+            if name == "build_transaction"
+                && self.policy.mode != PolicyMode::Locked
+                && self
+                    .leases
+                    .check_lease_for_approval(eff_session, args.get("lease_id").and_then(Value::as_str))
+                    .is_ok()
+            {
+                if let Err(err) = validate_dry_run_args(name, &args) {
+                    let dur = started.elapsed().as_millis() as u64;
+                    self.record_audit(eff_session, name, &args, true, true, "error", dur, Some(err.to_string()));
+                    return err_tool_result(&err);
+                }
+                let result = self.dispatch_tool(eff_session, name, &args).await;
+                let dur = started.elapsed().as_millis() as u64;
+                match result {
+                    Ok(mut content_blocks) => {
+                        if let Some(last) = content_blocks.last_mut()
+                            && let Some(text) = last.get("text").and_then(Value::as_str)
+                            && let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(text)
+                        {
+                            map.entry("dry_run").or_insert(json!(true));
+                            if !map.contains_key("validation")
+                                && let Ok(preview) = self.preview_dry_run(eff_session, name, &args)
+                                && let Some(v) = preview.get("validation")
+                            {
+                                map.insert("validation".into(), v.clone());
+                            }
+                            last["text"] = Value::String(serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_default());
+                        }
+                        apply_trust_tagging(name, &mut content_blocks);
+                        self.record_audit(eff_session, name, &args, true, true, "dry_run", dur, None);
+                        return ok_tool_result(content_blocks);
+                    }
+                    Err(err) => {
+                        self.record_audit(eff_session, name, &args, true, true, "error", dur, Some(err.to_string()));
+                        return err_tool_result(&err);
+                    }
+                }
+            }
             let res = self.preview_dry_run(eff_session, name, &args);
             let dur = started.elapsed().as_millis() as u64;
             match res {
@@ -906,11 +945,7 @@ impl McpRouter {
             }
 
             "radar_scan_avatars" => {
-                let max_radius_m = args
-                    .get("max_radius_m")
-                    .or_else(|| args.get("distance"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(96.0) as f32;
+                let max_radius_m = parse_opt_finite_f32_any(args, &["max_radius_m", "distance"])?.unwrap_or(96.0);
                 let limit = args
                     .get("limit")
                     .and_then(Value::as_u64)
@@ -923,11 +958,7 @@ impl McpRouter {
             }
 
             "radar_scan_objects" | "world_objects" => {
-                let max_radius_m = args
-                    .get("max_radius_m")
-                    .or_else(|| args.get("distance"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(32.0) as f32;
+                let max_radius_m = parse_opt_finite_f32_any(args, &["max_radius_m", "distance"])?.unwrap_or(32.0);
                 let root_only = args.get("root_only").and_then(Value::as_bool).unwrap_or(true);
                 let name_filter = args.get("name_filter").and_then(Value::as_str).map(str::to_owned);
                 let limit = args
@@ -1010,7 +1041,7 @@ impl McpRouter {
                     None => parse_vec3(args, "position")?,
                 };
                 let allow_flying = args.get("allow_flying").and_then(Value::as_bool).unwrap_or(false);
-                let stop_distance = args.get("stop_distance").and_then(Value::as_f64).unwrap_or(0.5) as f32;
+                let stop_distance = parse_opt_finite_f32(args, "stop_distance")?.unwrap_or(0.5);
                 let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
                 let raw_timeout = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(0);
                 let walk_timeout = if wait {
@@ -1063,7 +1094,7 @@ impl McpRouter {
                     "walk_to" => {
                         let position = parse_vec3_or_xyz(args)?;
                         let allow_flying = args.get("allow_flying").and_then(Value::as_bool).unwrap_or(false);
-                        let stop_distance = args.get("stop_distance").and_then(Value::as_f64).unwrap_or(0.75) as f32;
+                        let stop_distance = parse_opt_finite_f32(args, "stop_distance")?.unwrap_or(0.75);
                         let walk_timeout = if wait {
                             if raw_timeout == 0 {
                                 30_000
@@ -1262,7 +1293,7 @@ impl McpRouter {
             "camera_set" => {
                 let position = parse_vec3(args, "position")?;
                 let focus = parse_vec3(args, "focus")?;
-                let fov_deg = args.get("fov_deg").and_then(Value::as_f64).map(|v| v as f32);
+                let fov_deg = parse_opt_finite_f32(args, "fov_deg")?;
                 let _rb_guard = self.rollback_mutation_lock.lock().await;
                 let (resp, eff_lease) = self
                     .send_to_viewer_leased(
@@ -1293,9 +1324,9 @@ impl McpRouter {
             }
 
             "mesh_preview_camera" => {
-                let yaw_deg = args.get("yaw").and_then(Value::as_f64).unwrap_or(30.0) as f32;
-                let pitch_deg = args.get("pitch").and_then(Value::as_f64).unwrap_or(15.0) as f32;
-                let distance = args.get("distance").and_then(Value::as_f64).unwrap_or(3.0) as f32;
+                let yaw_deg = parse_opt_finite_f32(args, "yaw")?.unwrap_or(30.0);
+                let pitch_deg = parse_opt_finite_f32(args, "pitch")?.unwrap_or(15.0);
+                let distance = parse_opt_finite_f32(args, "distance")?.unwrap_or(3.0);
                 let _rb_guard = self.rollback_mutation_lock.lock().await;
                 let (resp, eff_lease) = self
                     .send_to_viewer_leased(
@@ -1321,17 +1352,9 @@ impl McpRouter {
                     "release" => CameraCommand::Release,
                     "focus_object" => CameraCommand::FocusObject {
                         object_id: req_str(args, "object_id")?,
-                        distance: args.get("distance").and_then(Value::as_f64).unwrap_or(4.0) as f32,
-                        pitch_deg: args
-                            .get("pitch_deg")
-                            .or_else(|| args.get("pitch"))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(15.0) as f32,
-                        yaw_deg: args
-                            .get("yaw_deg")
-                            .or_else(|| args.get("yaw"))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0) as f32,
+                        distance: parse_opt_finite_f32(args, "distance")?.unwrap_or(4.0),
+                        pitch_deg: parse_opt_finite_f32_any(args, &["pitch_deg", "pitch"])?.unwrap_or(15.0),
+                        yaw_deg: parse_opt_finite_f32_any(args, &["yaw_deg", "yaw"])?.unwrap_or(0.0),
                     },
                     "manual_transform" => CameraCommand::ManualTransform {
                         position: parse_vec3(args, "position")?,
@@ -1339,28 +1362,12 @@ impl McpRouter {
                             Some(v) => v,
                             None => parse_vec3(args, "focus")?,
                         },
-                        fov_deg: args
-                            .get("fov_deg")
-                            .or_else(|| args.get("fov"))
-                            .and_then(Value::as_f64)
-                            .map(|v| v as f32),
+                        fov_deg: parse_opt_finite_f32_any(args, &["fov_deg", "fov"])?,
                     },
                     "orbit" => CameraCommand::Orbit {
-                        delta_yaw_deg: args
-                            .get("delta_yaw")
-                            .or_else(|| args.get("delta_yaw_deg"))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0) as f32,
-                        delta_pitch_deg: args
-                            .get("delta_pitch")
-                            .or_else(|| args.get("delta_pitch_deg"))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0) as f32,
-                        zoom_delta: args
-                            .get("zoom")
-                            .or_else(|| args.get("zoom_delta"))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0) as f32,
+                        delta_yaw_deg: parse_opt_finite_f32_any(args, &["delta_yaw", "delta_yaw_deg"])?.unwrap_or(0.0),
+                        delta_pitch_deg: parse_opt_finite_f32_any(args, &["delta_pitch", "delta_pitch_deg"])?.unwrap_or(0.0),
+                        zoom_delta: parse_opt_finite_f32_any(args, &["zoom", "zoom_delta"])?.unwrap_or(0.0),
                     },
                     other => {
                         return Err(McpError::InvalidParams(format!("unknown camera_control mode '{other}'")));
@@ -1484,17 +1491,9 @@ impl McpRouter {
                     .or_else(|| args.get("show_hud"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let (default_w, default_h) = if name == "snapshot" { (1280, 720) } else { (1024, 1024) };
-                let max_w = args
-                    .get("width")
-                    .or_else(|| args.get("max_width"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(default_w) as u32;
-                let max_h = args
-                    .get("height")
-                    .or_else(|| args.get("max_height"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(default_h) as u32;
+                let (default_w, default_h) = if name == "snapshot" { (1280u32, 720u32) } else { (1024u32, 1024u32) };
+                let max_w = parse_opt_u32_any(args, &["width", "max_width"])?.unwrap_or(default_w);
+                let max_h = parse_opt_u32_any(args, &["height", "max_height"])?.unwrap_or(default_h);
                 let label = args.get("label").and_then(Value::as_str).unwrap_or("viewport").to_owned();
 
                 let resp = self
@@ -1544,8 +1543,8 @@ impl McpRouter {
 
             "capture_orbit" => {
                 let focus = parse_vec3(args, "focus")?;
-                let radius = args.get("radius").and_then(Value::as_f64).unwrap_or(3.0).max(0.5) as f32;
-                let height_offset = args.get("height_offset").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                let radius = parse_opt_finite_f32(args, "radius")?.unwrap_or(3.0).max(0.5);
+                let height_offset = parse_opt_finite_f32(args, "height_offset")?.unwrap_or(1.0);
                 let views = args.get("views").and_then(Value::as_u64).unwrap_or(4).clamp(1, 12) as usize;
                 let label = args.get("label").and_then(Value::as_str).unwrap_or("orbit").to_owned();
                 let evidence_kind = args
@@ -1916,7 +1915,7 @@ impl McpRouter {
                 let operation = match op_name {
                     "attach" | "wear" => AppearanceOperation::Attach {
                         item_id: parse_req_uuid(args, "item_id")?,
-                        attach_point: args.get("attach_point").and_then(Value::as_u64).map(|v| v as u8),
+                        attach_point: parse_opt_u8(args, "attach_point")?,
                         replace_existing: args.get("replace_existing").and_then(Value::as_bool).unwrap_or(false),
                     },
                     "detach" | "take_off" => AppearanceOperation::Detach {
@@ -1944,7 +1943,7 @@ impl McpRouter {
                 let position = parse_vec3(args, "position")?;
                 let scale = parse_opt_vec3(args, "scale")?.unwrap_or([0.5, 0.5, 0.5]);
                 let rotation_quat = parse_opt_vec4(args, "rotation_quat")?.unwrap_or([0.0, 0.0, 0.0, 1.0]);
-                let pcode = args.get("pcode").and_then(Value::as_u64).unwrap_or(9) as u8;
+                let pcode = parse_opt_u8(args, "pcode")?.unwrap_or(9);
                 let name = args.get("name").and_then(Value::as_str).map(str::to_owned);
                 let resp = self
                     .send_to_viewer(
@@ -2001,7 +2000,7 @@ impl McpRouter {
                 let local_id = parse_req_u32(args, "local_id")?;
                 let path_cut = parse_opt_vec2(args, "path_cut")?;
                 let profile_cut = parse_opt_vec2(args, "profile_cut")?;
-                let hollow = args.get("hollow").and_then(Value::as_f64).map(|v| v as f32);
+                let hollow = parse_opt_finite_f32(args, "hollow")?;
                 let twist = parse_opt_vec2(args, "twist")?;
                 let color = parse_opt_vec4(args, "color")?;
                 let texture_id = parse_opt_uuid(args, "texture_id")?;
@@ -2458,21 +2457,20 @@ impl McpRouter {
 
             "prim_set_material" => {
                 let local_id = parse_req_u32(args, "local_id")?;
-                let face = args.get("face").and_then(Value::as_i64).map(|v| v as i32);
+                let face = parse_opt_face_i32(args.get("face"), "face")?;
                 let texture_id = parse_opt_uuid(args, "texture_id")?;
                 let material_id = parse_opt_uuid(args, "material_id")?;
                 let color = parse_opt_vec4(args, "color")?;
                 let repeats = parse_opt_vec2(args, "repeats")?;
                 let offsets = parse_opt_vec2(args, "offsets")?;
-                let rotation_rad = args
-                    .get("rotation_rad")
-                    .and_then(Value::as_f64)
-                    .map(|v| v as f32)
-                    .or_else(|| args.get("rotation_deg").and_then(Value::as_f64).map(|d| (d as f32).to_radians()));
-                let glow = args.get("glow").and_then(Value::as_f64).map(|v| v as f32);
+                let rotation_rad = match parse_opt_finite_f32(args, "rotation_rad")? {
+                    Some(v) => Some(v),
+                    None => parse_opt_finite_f32(args, "rotation_deg")?.map(f32::to_radians),
+                };
+                let glow = parse_opt_finite_f32(args, "glow")?;
                 let fullbright = args.get("fullbright").and_then(Value::as_bool);
-                let alpha_mode = args.get("alpha_mode").and_then(Value::as_u64).map(|v| v as u8);
-                let bump_shiny = args.get("bump_shiny").and_then(Value::as_u64).map(|v| v as u8);
+                let alpha_mode = parse_opt_u8(args, "alpha_mode")?;
+                let bump_shiny = parse_opt_u8(args, "bump_shiny")?;
                 let resp = self
                     .send_to_viewer(
                         session_id,
@@ -2515,9 +2513,30 @@ impl McpRouter {
 
             "native_file_choose" => {
                 let dialog_id = args.get("dialog_id").and_then(Value::as_i64).unwrap_or(1);
-                let filename = req_str(args, "filename")?;
+                let raw_filename = req_str(args, "filename")?;
+                if self.policy.mode == PolicyMode::Locked {
+                    return Err(McpError::PermissionDenied(
+                        "AURORA_MCP_POLICY=locked: mutating actions are disabled in read-only mode".into(),
+                    ));
+                }
+                let valid_lease = self.leases.verify_for_mutation(session_id, lease_id.as_deref())?;
+                let filename = tokio::task::spawn_blocking(move || -> Result<String, McpError> {
+                    let canonical = asset_inspect::validate_local_file_path(
+                        &raw_filename,
+                        asset_inspect::ALLOWED_UPLOAD_EXTENSIONS,
+                        Some(asset_inspect::MAX_UPLOAD_ASSET_BYTES),
+                    )?;
+                    Ok(canonical.to_string_lossy().into_owned())
+                })
+                .await
+                .map_err(|e| McpError::Internal(format!("native_file_choose path validation join error: {e}")))??;
                 let resp = self
-                    .send_to_viewer(session_id, lease_id, ViewerRequest::NativeFileChoose { dialog_id, filename }, 8000)
+                    .send_to_viewer(
+                        session_id,
+                        Some(valid_lease),
+                        ViewerRequest::NativeFileChoose { dialog_id, filename },
+                        8000,
+                    )
                     .await?;
                 Ok(text_block(into_json(resp)))
             }
@@ -2533,9 +2552,9 @@ impl McpRouter {
                 let under = args.get("under").and_then(Value::as_str).unwrap_or("").to_owned();
                 let search_in = args.get("search_in").and_then(Value::as_str).unwrap_or("path").to_owned();
                 let match_mode = args.get("match").and_then(Value::as_str).unwrap_or("contains").to_owned();
-                let max_depth = args.get("max_depth").and_then(Value::as_u64).map(|v| v as usize);
+                let max_depth = parse_opt_usize(args, "max_depth")?;
                 let include_info = args.get("include_info").and_then(Value::as_bool).unwrap_or(false);
-                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let offset = parse_opt_usize(args, "offset")?.unwrap_or(0);
                 let limit = args
                     .get("limit")
                     .and_then(Value::as_u64)
@@ -2650,7 +2669,7 @@ impl McpRouter {
             // ---- Phase 6: Suite 3 — In-World Object Interaction, Notecards & Particles ----
             "object_touch" => {
                 let local_id = parse_req_u32(args, "local_id")?;
-                let face = args.get("face").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let face = i32::from(parse_opt_face_u8(args.get("face"), "face")?.unwrap_or(0));
                 let uv = parse_opt_vec2(args, "uv")?.unwrap_or([0.5, 0.5]);
                 let st = parse_opt_vec2(args, "st")?.unwrap_or([0.5, 0.5]);
                 let hold_ms = args.get("hold_ms").and_then(Value::as_u64).unwrap_or(50).clamp(0, 5000);
@@ -2744,12 +2763,12 @@ impl McpRouter {
                 let end_color = parse_opt_vec4(args, "end_color")?;
                 let start_scale = parse_opt_vec2(args, "start_scale")?;
                 let end_scale = parse_opt_vec2(args, "end_scale")?;
-                let particle_max_age = args.get("particle_max_age").and_then(Value::as_f64).map(|v| v as f32);
-                let burst_rate = args.get("burst_rate").and_then(Value::as_f64).map(|v| v as f32);
+                let particle_max_age = parse_opt_finite_f32(args, "particle_max_age")?;
+                let burst_rate = parse_opt_finite_f32(args, "burst_rate")?;
                 let burst_part_count = parse_opt_u32(args, "burst_part_count")?;
-                let burst_radius = args.get("burst_radius").and_then(Value::as_f64).map(|v| v as f32);
-                let burst_speed_min = args.get("burst_speed_min").and_then(Value::as_f64).map(|v| v as f32);
-                let burst_speed_max = args.get("burst_speed_max").and_then(Value::as_f64).map(|v| v as f32);
+                let burst_radius = parse_opt_finite_f32(args, "burst_radius")?;
+                let burst_speed_min = parse_opt_finite_f32(args, "burst_speed_min")?;
+                let burst_speed_max = parse_opt_finite_f32(args, "burst_speed_max")?;
                 let accel = parse_opt_vec3(args, "accel")?;
                 let omega = parse_opt_vec3(args, "omega")?;
                 let follow_src = args.get("follow_src").and_then(Value::as_bool);
@@ -2826,10 +2845,10 @@ impl McpRouter {
                 let temporary = args.get("temporary").and_then(Value::as_bool);
                 let phantom = args.get("phantom").and_then(Value::as_bool);
                 let shape_type = args.get("shape_type").and_then(Value::as_str).map(str::to_owned);
-                let density = args.get("density").and_then(Value::as_f64).map(|v| v as f32);
-                let friction = args.get("friction").and_then(Value::as_f64).map(|v| v as f32);
-                let restitution = args.get("restitution").and_then(Value::as_f64).map(|v| v as f32);
-                let gravity_multiplier = args.get("gravity_multiplier").and_then(Value::as_f64).map(|v| v as f32);
+                let density = parse_opt_finite_f32(args, "density")?;
+                let friction = parse_opt_finite_f32(args, "friction")?;
+                let restitution = parse_opt_finite_f32(args, "restitution")?;
+                let gravity_multiplier = parse_opt_finite_f32(args, "gravity_multiplier")?;
                 let animated_mesh = args.get("animated_mesh").and_then(Value::as_bool);
 
                 let resp = self
@@ -3059,12 +3078,7 @@ impl McpRouter {
 
             "environment_set_time" => {
                 let preset = args.get("preset").and_then(Value::as_str).map(str::to_owned);
-                let time_of_day = args
-                    .get("time_of_day")
-                    .or_else(|| args.get("hour"))
-                    .or_else(|| args.get("time"))
-                    .and_then(Value::as_f64)
-                    .map(|f| f as f32);
+                let time_of_day = parse_opt_finite_f32_any(args, &["time_of_day", "hour", "time"])?;
 
                 let _rb_guard = self.rollback_mutation_lock.lock().await;
                 let (resp, eff_lease) = self
@@ -3104,11 +3118,7 @@ impl McpRouter {
                 let avatar_uuid = req_str(args, "avatar_uuid")
                     .or_else(|_| req_str(args, "target_uuid"))
                     .or_else(|_| req_str(args, "agent_id"))?;
-                let volume = args
-                    .get("volume")
-                    .and_then(Value::as_f64)
-                    .ok_or_else(|| McpError::InvalidParams("missing required number 'volume' [0.0..1.0]".into()))?
-                    as f32;
+                let volume = parse_req_finite_f32(args, "volume")?;
                 let resp = self
                     .send_to_viewer(
                         session_id,
@@ -3209,7 +3219,7 @@ impl McpRouter {
                 let origin = parse_opt_vec3(args, "origin")?;
                 let target = parse_opt_vec3(args, "target")?;
                 let direction = parse_opt_vec3(args, "direction")?;
-                let max_distance = args.get("max_distance").and_then(Value::as_f64).unwrap_or(128.0).clamp(0.1, 512.0) as f32;
+                let max_distance = parse_opt_finite_f32(args, "max_distance")?.unwrap_or(128.0).clamp(0.1, 512.0);
                 let include_avatars = args.get("include_avatars").and_then(Value::as_bool).unwrap_or(true);
                 let include_terrain = args.get("include_terrain").and_then(Value::as_bool).unwrap_or(true);
                 let include_phantom = args.get("include_phantom").and_then(Value::as_bool).unwrap_or(false);
@@ -3258,8 +3268,8 @@ impl McpRouter {
             }
 
             "region_info" => {
-                let x = args.get("x").and_then(Value::as_f64).map(|v| v as f32);
-                let y = args.get("y").and_then(Value::as_f64).map(|v| v as f32);
+                let x = parse_opt_finite_f32(args, "x")?;
+                let y = parse_opt_finite_f32(args, "y")?;
                 let resp = self.send_to_viewer(session_id, None, ViewerRequest::RegionInfo { x, y }, 5_000).await?;
                 Ok(text_block(into_json(resp)))
             }
@@ -3272,8 +3282,8 @@ impl McpRouter {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let grid_x = args.get("grid_x").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok());
-                let grid_y = args.get("grid_y").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok());
+                let grid_x = parse_opt_u16(args, "grid_x")?;
+                let grid_y = parse_opt_u16(args, "grid_y")?;
                 if name.is_none() && (grid_x.is_none() || grid_y.is_none()) {
                     return Err(McpError::InvalidParams("provide 'name' or both 'grid_x' and 'grid_y'".into()));
                 }
@@ -3323,7 +3333,7 @@ impl McpRouter {
 
             "search_places" => {
                 let query = req_str(args, "query")?;
-                let category = args.get("category").and_then(Value::as_i64).unwrap_or(-1) as i8;
+                let category = parse_opt_i8(args, "category")?.unwrap_or(-1);
                 let pg = args.get("pg").and_then(Value::as_bool).unwrap_or(true);
                 let mature = args.get("mature").and_then(Value::as_bool).unwrap_or(false);
                 let adult = args.get("adult").and_then(Value::as_bool).unwrap_or(false);
@@ -3764,7 +3774,7 @@ impl McpRouter {
 
             "prim_set_gltf_material" => {
                 let local_id = parse_req_u32(args, "local_id")?;
-                let face = args.get("face").and_then(Value::as_i64).map(|v| v as i32);
+                let face = parse_opt_face_i32(args.get("face"), "face")?;
                 let asset_id = parse_opt_uuid_any(args, &["asset_id", "material_id"])?;
                 let clear_override = args.get("clear_override").and_then(Value::as_bool).unwrap_or(false);
                 let resp = self
@@ -4102,6 +4112,8 @@ impl McpRouter {
                 "upload_budget": self.policy.upload_budget,
                 "upload_spent": upload_spent,
                 "upload_budget_remaining": upload_remaining,
+                "supervised_pay_threshold": self.policy.supervised_pay_threshold,
+                "supervised_upload_threshold": self.policy.supervised_upload_threshold,
                 "debit_allow": self.policy.debit_allow,
                 "settings_allow": self.policy.settings_allow,
                 "ask_deny_on_timeout": self.policy.ask_deny_on_timeout,
@@ -4198,7 +4210,11 @@ impl McpRouter {
                     )
                     .await
                     .map_err(|e| (-32002, e.to_string()))?;
-                into_json(resp)
+                let mut val = into_json(resp);
+                if let Value::Object(map) = &mut val {
+                    map.insert("trust".into(), json!("untrusted_world_content"));
+                }
+                val
             }
             _ if uri.starts_with("aurora://capture/") => {
                 let id = uri.trim_start_matches("aurora://capture/");
@@ -4375,11 +4391,17 @@ fn validate_dry_run_args(name: &str, args: &Value) -> Result<(), McpError> {
         }
         "prim_set_material" => {
             parse_req_u32(args, "local_id")?;
+            parse_opt_face_i32(args.get("face"), "face")?;
             parse_opt_uuid(args, "texture_id")?;
             parse_opt_uuid(args, "material_id")?;
             parse_opt_vec4(args, "color")?;
             parse_opt_vec2(args, "repeats")?;
             parse_opt_vec2(args, "offsets")?;
+            parse_opt_finite_f32(args, "rotation_rad")?;
+            parse_opt_finite_f32(args, "rotation_deg")?;
+            parse_opt_finite_f32(args, "glow")?;
+            parse_opt_u8(args, "alpha_mode")?;
+            parse_opt_u8(args, "bump_shiny")?;
         }
         "prim_set_particles" => {
             parse_req_u32(args, "local_id")?;
@@ -4419,6 +4441,7 @@ fn validate_dry_run_args(name: &str, args: &Value) -> Result<(), McpError> {
         }
         "object_touch" => {
             parse_req_u32(args, "local_id")?;
+            parse_opt_face_u8(args.get("face"), "face")?;
             parse_opt_vec2(args, "uv")?;
             parse_opt_vec2(args, "st")?;
         }
@@ -4500,6 +4523,7 @@ fn validate_dry_run_args(name: &str, args: &Value) -> Result<(), McpError> {
         }
         "prim_set_gltf_material" => {
             parse_req_u32(args, "local_id")?;
+            parse_opt_face_i32(args.get("face"), "face")?;
             parse_opt_uuid_any(args, &["asset_id", "material_id"])?;
         }
         "lsl_write_and_compile" => {
@@ -4841,10 +4865,10 @@ fn rate_bucket_for_tool_name(name: &str, args: &Value) -> Option<RateBucket> {
             let leaving = args
                 .get("action")
                 .and_then(Value::as_str)
-                .is_some_and(|a| a.eq_ignore_ascii_case("leave"));
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("leave"));
             if leaving { None } else { Some(RateBucket::Im) }
         }
-        "nav_move_and_teleport" => match args.get("action").and_then(Value::as_str) {
+        "nav_move_and_teleport" => match args.get("action").and_then(Value::as_str).map(str::trim) {
             Some("teleport" | "teleport_to") => Some(RateBucket::Teleport),
             _ => None,
         },
@@ -4853,7 +4877,7 @@ fn rate_bucket_for_tool_name(name: &str, args: &Value) -> Option<RateBucket> {
             if args
                 .get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|n| n.eq_ignore_ascii_case("world.teleport_home"))
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case("world.teleport_home"))
             {
                 Some(RateBucket::Teleport)
             } else {
@@ -5205,6 +5229,62 @@ fn parse_u32_vec(args: &Value, list_key: &str, single_key: &str) -> Result<Vec<u
     Ok(ids)
 }
 
+fn parse_opt_u8(args: &Value, key: &str) -> Result<Option<u8>, McpError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| McpError::InvalidParams(format!("'{key}' must be a non-negative integer in 0..=255")))?;
+            u8::try_from(n)
+                .map(Some)
+                .map_err(|_| McpError::InvalidParams(format!("'{key}' ({n}) exceeds u8::MAX (255)")))
+        }
+    }
+}
+
+fn parse_opt_u16(args: &Value, key: &str) -> Result<Option<u16>, McpError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| McpError::InvalidParams(format!("'{key}' must be a non-negative integer in 0..=65535")))?;
+            u16::try_from(n)
+                .map(Some)
+                .map_err(|_| McpError::InvalidParams(format!("'{key}' ({n}) exceeds u16::MAX (65535)")))
+        }
+    }
+}
+
+fn parse_opt_i8(args: &Value, key: &str) -> Result<Option<i8>, McpError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| McpError::InvalidParams(format!("'{key}' must be an integer in -128..=127")))?;
+            i8::try_from(n)
+                .map(Some)
+                .map_err(|_| McpError::InvalidParams(format!("'{key}' ({n}) is outside i8 range (-128..=127)")))
+        }
+    }
+}
+
+fn parse_opt_usize(args: &Value, key: &str) -> Result<Option<usize>, McpError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| McpError::InvalidParams(format!("'{key}' must be a non-negative integer")))?;
+            usize::try_from(n)
+                .map(Some)
+                .map_err(|_| McpError::InvalidParams(format!("'{key}' ({n}) exceeds platform usize::MAX")))
+        }
+    }
+}
+
 fn parse_finite_f32(v: &Value, label: &str) -> Result<f32, McpError> {
     let raw = v
         .as_f64()
@@ -5214,6 +5294,30 @@ fn parse_finite_f32(v: &Value, label: &str) -> Result<f32, McpError> {
         return Err(McpError::InvalidParams(format!("{label} must be a finite number")));
     }
     Ok(f)
+}
+
+fn parse_opt_finite_f32(args: &Value, key: &str) -> Result<Option<f32>, McpError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => parse_finite_f32(v, &format!("'{key}'")).map(Some),
+    }
+}
+
+fn parse_opt_finite_f32_any(args: &Value, keys: &[&str]) -> Result<Option<f32>, McpError> {
+    for &key in keys {
+        if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
+            return parse_finite_f32(v, &format!("'{key}'")).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn parse_req_finite_f32(args: &Value, key: &str) -> Result<f32, McpError> {
+    let v = args
+        .get(key)
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| McpError::InvalidParams(format!("missing required number '{key}'")))?;
+    parse_finite_f32(v, &format!("'{key}'"))
 }
 
 fn parse_vec2(args: &Value, key: &str) -> Result<[f32; 2], McpError> {
@@ -7079,12 +7183,12 @@ fn all_tool_definitions_with_hints(destructive_hints: bool) -> Vec<ToolDefinitio
         },
         ToolDefinition {
             name: "avatar_animation_play".into(),
-            description: "Start playing an animation on the agent avatar. Accepts either standard names ('dance', 'dance1'..'dance8', 'wave', 'bow', 'clap', 'cheer', 'point', 'shrug', 'laugh', 'cry', 'kiss', 'sit', 'stand', 'walk', 'run', 'fly', 'hover', 'type') or an asset UUID.".into(),
+            description: "Start playing an animation on the agent avatar. Accepts standard Second Life built-in names ('dance', 'dance1'..'dance8', 'wave', 'hello', 'bow', 'clap', 'cheer', 'point', 'shrug', 'laugh', 'cry', 'kiss', 'sit', 'sit_ground', 'stand', 'walk', 'run', 'fly', 'hover', 'type') or an asset UUID.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "animation": { "type": "string", "description": "Animation name (e.g. 'dance', 'wave', 'bow', 'clap') or asset UUID" },
-                    "loop": { "type": "boolean", "description": "Whether the animation loops (default true)" }
+                    "animation": { "type": "string", "description": "Built-in animation preset name (e.g. 'dance1'..'dance8', 'wave', 'bow', 'clap', 'sit', 'type') or asset UUID" },
+                    "loop": { "type": "boolean", "description": "Optional hint; built-in Second Life animations use the looping flag baked into the animation asset (loop: false stops a local preview after a single cycle)" }
                 },
                 "required": ["animation"]
             }),
@@ -8354,7 +8458,9 @@ fn output_schema_for(name: &str) -> Option<Value> {
         "economy_get_balance" => Some(json!({
             "type": "object",
             "properties": {
-                "balance": { "type": ["integer", "null"] }
+                "agent_id": { "type": ["string", "null"] },
+                "balance_l$": { "type": ["integer", "null"] },
+                "currency": { "type": "string" }
             }
         })),
         "parcel_info" => Some(json!({
@@ -9927,6 +10033,37 @@ mod tests {
             .call_tool_in_session("sess-a", "notecard_write", json!({ "lease_id": lid, "body": big_note }))
             .await;
         assert_eq!(note_err["isError"], json!(true), "{note_err}");
+
+        // 6. Commit 2 validation: negative face on object_touch, overflowing u8 pcode, and non-finite float rejected.
+        let bad_touch = router
+            .call_tool_in_session("sess-a", "object_touch", json!({ "lease_id": lid, "local_id": 1, "face": -1 }))
+            .await;
+        assert_eq!(bad_touch["isError"], json!(true), "{bad_touch}");
+        let bad_pcode = router
+            .call_tool_in_session(
+                "sess-a",
+                "prim_rez_new",
+                json!({ "lease_id": lid, "position": [128.0, 128.0, 25.0], "pcode": 300 }),
+            )
+            .await;
+        assert_eq!(bad_pcode["isError"], json!(true), "{bad_pcode}");
+        let bad_float = router
+            .call_tool_in_session("sess-a", "radar_scan_avatars", json!({ "max_radius_m": 1e39 }))
+            .await;
+        assert_eq!(bad_float["isError"], json!(true), "{bad_float}");
+        // native_file_choose refuses outside paths before reaching viewer.
+        let bad_file = router
+            .call_tool_in_session(
+                "sess-a",
+                "native_file_choose",
+                json!({ "lease_id": lid, "dialog_id": 1, "filename": "/etc/passwd" }),
+            )
+            .await;
+        assert_eq!(bad_file["isError"], json!(true), "{bad_file}");
+        // aurora://inventory/* resource carries untrusted_world_content trust tag.
+        let inv_res = router.read_resource("sess-a", "aurora://inventory/").await.expect("inv resource");
+        let inv_text = inv_res["contents"][0]["text"].as_str().unwrap();
+        assert!(inv_text.contains("\"untrusted_world_content\""), "{inv_text}");
 
         drop(router);
         let _ = responder.await;
