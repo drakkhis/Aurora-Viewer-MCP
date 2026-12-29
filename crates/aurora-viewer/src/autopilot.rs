@@ -367,8 +367,8 @@ impl AutoPilot {
     }
 
     /// startAutoPilotGlobal without a stop distance: the square root of the
-    /// distance, 0.5 m at least. Never flying (walkToClickedLocation).
-    pub fn start(from: Vec3, target: Vec3, run: bool, now: Instant) -> AutoPilot {
+    /// distance, 0.5 m at least.
+    pub fn start(from: Vec3, target: Vec3, run: bool, flying: bool, now: Instant) -> AutoPilot {
         let distance = from.distance(target);
         AutoPilot {
             target,
@@ -380,7 +380,7 @@ impl AutoPilot {
             on_arrival: None,
             leader: None,
             subject: None,
-            flying: false,
+            flying,
             avatar_flight: None,
             waiting: false,
             previous_position: from,
@@ -412,7 +412,7 @@ impl AutoPilot {
         AutoPilot {
             stop_distance,
             on_arrival: Some(arrival),
-            ..AutoPilot::start(from, target, false, now)
+            ..AutoPilot::start(from, target, false, false, now)
         }
     }
 
@@ -430,7 +430,7 @@ impl AutoPilot {
                 flying: None,
                 landing_height: target.z,
             }),
-            ..Self::start(from, target, false, now)
+            ..Self::start(from, target, false, flying, now)
         }
     }
 
@@ -1005,19 +1005,19 @@ mod tests {
     #[test]
     fn the_stop_distance_grows_with_the_distance() {
         let t = Instant::now();
-        assert_eq!(AutoPilot::start(Vec3::ZERO, Vec3::new(0.1, 0.0, 0.0), false, t).stop_distance, 0.5);
-        let far = AutoPilot::start(Vec3::ZERO, Vec3::new(16.0, 0.0, 0.0), false, t);
+        assert_eq!(AutoPilot::start(Vec3::ZERO, Vec3::new(0.1, 0.0, 0.0), false, false, t).stop_distance, 0.5);
+        let far = AutoPilot::start(Vec3::ZERO, Vec3::new(16.0, 0.0, 0.0), false, false, t);
         assert!((far.stop_distance - 4.0).abs() < 1e-5);
     }
 
     #[test]
     fn a_far_target_ahead_walks_fast_and_a_near_one_slowly() {
         let t = Instant::now();
-        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(30.0, 0.0, 0.0), false, t);
+        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(30.0, 0.0, 0.0), false, false, t);
         let s = ap.step(Vec3::ZERO, 0.0, FRAME);
         assert_eq!(s.flags & (control::FAST_AT | control::AT_POS), control::FAST_AT | control::AT_POS);
         assert_eq!(s.finish, None);
-        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(3.0, 0.0, 0.0), false, t);
+        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(3.0, 0.0, 0.0), false, false, t);
         let s = ap.step(Vec3::ZERO, 0.0, FRAME);
         assert_ne!(s.flags & control::AT_POS, 0);
         assert_eq!(s.flags & control::FAST_AT, 0);
@@ -1027,17 +1027,17 @@ mod tests {
     fn the_body_turns_toward_the_target_on_the_right_side() {
         let t = Instant::now();
         // target to the left (+Y while facing +X)
-        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(0.0, 10.0, 0.0), false, t);
+        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(0.0, 10.0, 0.0), false, false, t);
         let s = ap.step(Vec3::ZERO, 0.0, FRAME);
         assert!(s.yaw > 0.0);
         assert_ne!(s.flags & control::YAW_POS, 0);
         // to the right
-        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(0.0, -10.0, 0.0), false, t);
+        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(0.0, -10.0, 0.0), false, false, t);
         let s = ap.step(Vec3::ZERO, 0.0, FRAME);
         assert!(s.yaw < 0.0);
         assert_ne!(s.flags & control::YAW_NEG, 0);
         // sideways and close: no step forward until it faces the target
-        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(0.0, 2.0, 0.0), false, t);
+        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(0.0, 2.0, 0.0), false, false, t);
         let s = ap.step(Vec3::ZERO, 0.0, FRAME);
         assert_eq!(s.flags & (control::AT_POS | control::AT_NEG), 0);
     }
@@ -1045,7 +1045,7 @@ mod tests {
     #[test]
     fn the_walk_stops_within_its_stop_distance() {
         let t = Instant::now();
-        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(9.0, 0.0, 0.0), false, t);
+        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(9.0, 0.0, 0.0), false, false, t);
         // stop distance 3 m
         let s = ap.step(Vec3::new(6.5, 0.0, 0.0), 0.0, FRAME);
         assert_eq!(s.finish, Some(Finish::Arrived));
@@ -1055,7 +1055,7 @@ mod tests {
     #[test]
     fn a_walk_that_gets_no_nearer_gives_up() {
         let t = Instant::now();
-        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(20.0, 0.0, 0.0), false, t);
+        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(20.0, 0.0, 0.0), false, false, t);
         let mut finish = None;
         for _ in 0..200 {
             let s = ap.step(Vec3::ZERO, 0.0, FRAME);
@@ -1066,7 +1066,7 @@ mod tests {
         }
         assert_eq!(finish, Some(Finish::NoProgress));
         // walking toward it never gives up early
-        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(20.0, 0.0, 0.0), false, t);
+        let mut ap = AutoPilot::start(Vec3::ZERO, Vec3::new(20.0, 0.0, 0.0), false, false, t);
         for i in 1..90 {
             let s = ap.step(Vec3::new(i as f32 * 0.05, 0.0, 0.0), 0.0, FRAME);
             assert_eq!(s.finish, None);

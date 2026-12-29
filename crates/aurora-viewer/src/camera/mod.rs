@@ -1515,6 +1515,9 @@ impl Camera {
     /// originally BSD-3-Clause, Copyright (c) 2010 Modular Systems: its notice
     /// is at the top of `cmdline/mod.rs` and in NOTICE.md.)
     pub fn set_view(&mut self, camera: Vec3, focus: Vec3, agent: &mut AgentState, s: &CameraSettings) {
+        if !camera.is_finite() || !focus.is_finite() {
+            return;
+        }
         self.unlock_view(agent, s);
         self.set_camera_pos_and_focus(camera, focus, None, s);
     }
@@ -1987,6 +1990,9 @@ impl Camera {
     /// gives way to every frame. `end_agent_free` hands the view back (and
     /// restores a user-owned free camera if one was active before).
     pub fn set_free_view(&mut self, eye: Vec3, focus: Vec3, agent: &mut AgentState, s: &CameraSettings) -> u64 {
+        if !eye.is_finite() || !focus.is_finite() {
+            return self.free.map_or(0, |slot| slot.slot_id);
+        }
         self.clear_flycam();
         if self.mouselook() {
             self.change_to_default(agent, s);

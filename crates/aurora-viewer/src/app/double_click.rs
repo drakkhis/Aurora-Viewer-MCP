@@ -146,7 +146,7 @@ impl App {
         self.world.following_avatar = None;
         self.follow_recovery = None;
         self.follow_ui.open = false;
-        self.autopilot = Some(AutoPilot::start(agent.position, target, run, Instant::now()));
+        self.autopilot = Some(AutoPilot::start(agent.position, target, run, agent.flying, Instant::now()));
         self.autopilot_stop_pending = false;
         self.autopilot_flags = 0;
         self.release_native_movelock();

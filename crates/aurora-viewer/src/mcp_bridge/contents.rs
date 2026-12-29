@@ -793,10 +793,62 @@ impl App {
                 replace,
             } => self.add_item(p, inventory_item, running, replace, false, items, json!({}), now),
             ContentsOp::Notecard { name, body, replace } => {
-                if !replace && items.iter().any(|it| it.name == name) {
-                    return Some(Err(McpError::InvalidParams(format!(
-                        "'{name}' is already in this object: pass replace: true to replace it"
+                if self.world.rlva.has("viewnote") {
+                    return Some(Err(McpError::PermissionDenied(
+                        "RLVa @viewnote prevents editing notecards".into(),
+                    )));
+                }
+                if self.world.rlva.has("showinv") {
+                    return Some(Err(McpError::PermissionDenied(
+                        "RLVa @showinv prevents creating inventory notecards".into(),
+                    )));
+                }
+                let Some(idx) = self.world.objects.index_of_uuid(&p.object_uuid) else {
+                    return Some(Err(McpError::InvalidParams(format!("object {} is gone", p.local_id))));
+                };
+                if let Err(e) = self.check_object_modify_permission(idx) {
+                    return Some(Err(e));
+                }
+                if self.world.rlva_contents_locked(idx) || self.world.rlva_locked_attachment(idx) {
+                    return Some(Err(McpError::PermissionDenied(
+                        "RLVa prevents modifying this object's contents".into(),
+                    )));
+                }
+                let probe_notecard = aurora_net::inventory::InvItem {
+                    name: name.clone(),
+                    asset_type: 7,
+                    inv_type: 7,
+                    creator: self.world.agent_id,
+                    owner: self.world.agent_id,
+                    base_mask: 0x7FFF_FFFF,
+                    owner_mask: 0x7FFF_FFFF,
+                    next_owner_mask: 0x7FFF_FFFF,
+                    ..Default::default()
+                };
+                if let Err(reason) = crate::build::contents_drop::accepts(&self.world, idx, &probe_notecard) {
+                    return Some(Err(McpError::PermissionDenied(format!(
+                        "Target object does not accept dropped notecards ({reason})"
                     ))));
+                }
+                let matches: Vec<&TaskItem> = items.iter().filter(|it| !it.is_folder && it.name == name).collect();
+                if matches.len() > 1 {
+                    return Some(Err(McpError::InvalidParams(format!(
+                        "{} items named '{}' exist in this object: remove duplicates by item_id before replacing",
+                        matches.len(),
+                        name
+                    ))));
+                }
+                if !matches.is_empty() {
+                    if !replace {
+                        return Some(Err(McpError::InvalidParams(format!(
+                            "'{name}' is already in this object: pass replace: true to replace it"
+                        ))));
+                    }
+                    if !self.build.contents_removable(&self.world, idx) {
+                        return Some(Err(McpError::PermissionDenied(
+                            "cannot remove existing item from this object's contents".into(),
+                        )));
+                    }
                 }
                 let encoded = match aurora_net::inventory::notecard::Notecard::default().encode(&body) {
                     Ok(e) => e,
@@ -811,13 +863,16 @@ impl App {
                     .map_or(self.world.inventory.root, |f| f.info.id);
                 let request_id = Uuid::new_v4();
                 self.mcp_bridge.mcp_owned_notecard_requests.insert(request_id);
-                self.send(NetCommand::CreateNotecardItem {
+                if let Err(e) = self.mcp_send(NetCommand::CreateNotecardItem {
                     request: request_id,
                     parent,
                     name: name.clone(),
                     data: encoded.clone(),
                     permissions: None,
-                });
+                }) {
+                    self.mcp_bridge.mcp_owned_notecard_requests.remove(&request_id);
+                    return Some(Err(e));
+                }
                 let (created_item, create_error) = match self.mcp_bridge.early_notecard_saves.remove(&request_id) {
                     Some(Ok(id)) => (Some(id), None),
                     Some(Err(err)) => (None, Some(err)),

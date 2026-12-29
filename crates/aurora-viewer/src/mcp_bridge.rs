@@ -64,6 +64,49 @@ fn script_source_fingerprint(source_code: &str) -> (usize, String) {
     (source_code.len(), sha256)
 }
 
+/// Iterative glob matcher supporting `*` (0+ chars) and `?` (1 char).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn check_finite_f32(v: f32, field: &str) -> Result<(), McpError> {
+    if !v.is_finite() {
+        return Err(McpError::InvalidParams(format!("'{field}' must be a finite number")));
+    }
+    Ok(())
+}
+
+fn check_finite_arr<const N: usize>(arr: [f32; N], field: &str) -> Result<(), McpError> {
+    if !arr.iter().all(|c| c.is_finite()) {
+        return Err(McpError::InvalidParams(format!("'{field}' must contain only finite numbers")));
+    }
+    Ok(())
+}
+
 fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     let n = needle_lower.as_bytes();
     if n.is_empty() {
@@ -2980,13 +3023,21 @@ impl App {
                         return;
                     }
                 }
+                if !position.iter().all(|c| c.is_finite()) {
+                    let _ = reply_tx.send(Err(McpError::InvalidParams(
+                        "position must contain only finite numbers".into(),
+                    )));
+                    return;
+                }
                 if !stop_distance.is_finite() || stop_distance <= 0.0 {
                     let _ = reply_tx.send(Err(McpError::InvalidParams(
                         "stop_distance must be a finite positive number".into(),
                     )));
                     return;
                 }
-                if allow_flying {
+                if allow_flying && !self.world.agent.flying && crate::autopilot::can_takeoff(&self.world) {
+                    self.release_native_movelock();
+                    self.movement_runtime.cancel_water_exit();
                     self.world.agent.flying = true;
                 }
                 if self.mcp_bridge.mcp_walk.is_some() {
@@ -2994,7 +3045,8 @@ impl App {
                 }
                 let now = Instant::now();
                 let pilot =
-                    crate::autopilot::AutoPilot::start(self.world.agent.position, target, false, now).with_stop_distance(stop_distance);
+                    crate::autopilot::AutoPilot::start(self.world.agent.position, target, false, self.world.agent.flying, now)
+                        .with_stop_distance(stop_distance);
                 let effective_stop_distance = pilot.stop_distance();
                 self.autopilot = Some(pilot);
                 self.mcp_bridge.mcp_walk = Some(McpWalk {
@@ -3174,6 +3226,12 @@ impl App {
                         pitch_deg,
                         yaw_deg,
                     } => {
+                        if !distance.is_finite() || !pitch_deg.is_finite() || !yaw_deg.is_finite() {
+                            let _ = reply_tx.send(Err(McpError::InvalidParams(
+                                "camera focus parameters (distance, pitch_deg, yaw_deg) must be finite".into(),
+                            )));
+                            return;
+                        }
                         let focus = self
                             .resolve_prim_index(&object_id)
                             .and_then(|idx| crate::build::replace::region_transform(&self.world, idx).map(|(p, _)| p))
@@ -3188,6 +3246,15 @@ impl App {
                         self.mcp_bridge.camera_free_slot = Some(slot_id);
                     }
                     CameraCommand::ManualTransform { position, focus, fov_deg } => {
+                        if !position.iter().all(|c| c.is_finite())
+                            || !focus.iter().all(|c| c.is_finite())
+                            || fov_deg.is_some_and(|f| !f.is_finite())
+                        {
+                            let _ = reply_tx.send(Err(McpError::InvalidParams(
+                                "camera transform parameters (position, focus, fov_deg) must be finite".into(),
+                            )));
+                            return;
+                        }
                         let slot_id = self.camera.set_free_view(
                             Vec3::from_array(position),
                             Vec3::from_array(focus),
@@ -3206,6 +3273,12 @@ impl App {
                         delta_pitch_deg,
                         zoom_delta,
                     } => {
+                        if !delta_yaw_deg.is_finite() || !delta_pitch_deg.is_finite() || !zoom_delta.is_finite() {
+                            let _ = reply_tx.send(Err(McpError::InvalidParams(
+                                "camera orbit parameters (delta_yaw_deg, delta_pitch_deg, zoom_delta) must be finite".into(),
+                            )));
+                            return;
+                        }
                         let current_dist = (self.camera.position - self.camera.target).length().max(0.5);
                         let new_dist = (current_dist + zoom_delta).max(0.5);
                         if self.mcp_bridge.camera_free_slot.is_some() {
@@ -3232,6 +3305,12 @@ impl App {
                         pitch_deg,
                         distance,
                     } => {
+                        if !yaw_deg.is_finite() || !pitch_deg.is_finite() || !distance.is_finite() {
+                            let _ = reply_tx.send(Err(McpError::InvalidParams(
+                                "mesh_preview_camera parameters (yaw_deg, pitch_deg, distance) must be finite".into(),
+                            )));
+                            return;
+                        }
                         let focus = self.world.agent.position + Vec3::new(0.0, 0.0, 0.5);
                         let yaw = yaw_deg.to_radians();
                         let pitch = pitch_deg.to_radians();
@@ -5421,16 +5500,32 @@ impl App {
             return Err(McpError::NotInWorld);
         };
         let mut updates = Vec::new();
+        let mut name_cmds = Vec::new();
+        let mut desc_cmds = Vec::new();
         for spec in &transforms {
             let (idx, _) = self.resolve_prim_by_local_id(spec.local_id)?;
             self.check_object_modify_permission(idx)?;
+            if let Some(p) = spec.position {
+                check_finite_arr(p, "position")?;
+            }
+            if let Some(s) = spec.scale {
+                check_finite_arr(s, "scale")?;
+            }
+            if let Some(e) = spec.rotation_euler_deg {
+                check_finite_arr(e, "rotation_euler_deg")?;
+            }
             // UPD_LINKED_SETS: without it a root's move left every child where
             // it was (an Incubator's lamp and eggs stayed 23 cm up when its root
             // was lowered, 15 Nov)
             let is_root = self.world.objects.get(idx).is_some_and(|o| o.parent_id == 0);
             let new_pos = spec.position.map(Vec3::from_array);
             let new_rot = if let Some(q) = spec.rotation_quat {
-                Some(Quat::from_array(q).normalize())
+                check_finite_arr(q, "rotation_quat")?;
+                let quat = Quat::from_array(q);
+                if quat.length_squared() <= 1e-12 {
+                    return Err(McpError::InvalidParams("rotation_quat must be non-zero".into()));
+                }
+                Some(quat.normalize())
             } else {
                 spec.rotation_euler_deg
                     .map(|r| Quat::from_euler(EulerRot::XYZ, r[0].to_radians(), r[1].to_radians(), r[2].to_radians()))
@@ -5447,22 +5542,28 @@ impl App {
                 });
             }
             if let Some(name) = &spec.name {
-                self.send(NetCommand::Build(BuildCmd::SetName {
-                    handle,
-                    local_ids: vec![spec.local_id],
-                    name: name.clone(),
-                }));
+                name_cmds.push((spec.local_id, name.clone()));
             }
             if let Some(desc) = &spec.description {
-                self.send(NetCommand::Build(BuildCmd::SetDescription {
-                    handle,
-                    local_ids: vec![spec.local_id],
-                    description: desc.clone(),
-                }));
+                desc_cmds.push((spec.local_id, desc.clone()));
             }
         }
         if !updates.is_empty() {
             self.mcp_send(NetCommand::Build(BuildCmd::Transform { handle, updates }))?;
+        }
+        for (local_id, name) in name_cmds {
+            self.mcp_send(NetCommand::Build(BuildCmd::SetName {
+                handle,
+                local_ids: vec![local_id],
+                name,
+            }))?;
+        }
+        for (local_id, description) in desc_cmds {
+            self.mcp_send(NetCommand::Build(BuildCmd::SetDescription {
+                handle,
+                local_ids: vec![local_id],
+                description,
+            }))?;
         }
         Ok(ViewerResponse::Json(json!({
             "transformed_count": transforms.len(),
@@ -5483,6 +5584,21 @@ impl App {
         let Some(handle) = self.world.main_region else {
             return Err(McpError::NotInWorld);
         };
+        if let Some(pc) = path_cut {
+            check_finite_arr(pc, "path_cut")?;
+        }
+        if let Some(pc) = profile_cut {
+            check_finite_arr(pc, "profile_cut")?;
+        }
+        if let Some(h) = hollow {
+            check_finite_f32(h, "hollow")?;
+        }
+        if let Some(tw) = twist {
+            check_finite_arr(tw, "twist")?;
+        }
+        if let Some(rgba) = color {
+            check_finite_arr(rgba, "color")?;
+        }
         let (idx, _) = self.resolve_prim_by_local_id(local_id)?;
         self.check_object_modify_permission(idx)?;
         let resolved_texture = texture_id
@@ -5512,8 +5628,10 @@ impl App {
 
         if color.is_some() || resolved_texture.is_some() {
             let num_faces = self.build.num_faces(&self.world, idx);
-            let obj = self.world.objects.get_mut(idx).unwrap();
-            let mut te = obj.te.as_deref().cloned().unwrap_or_default();
+            let (mut te, media_url) = {
+                let obj = self.world.objects.get(idx).unwrap();
+                (obj.te.as_deref().cloned().unwrap_or_default(), obj.media_url.clone())
+            };
             if let Some(rgba) = color {
                 for face in &mut te.faces {
                     face.color = rgba;
@@ -5525,15 +5643,16 @@ impl App {
                 }
             }
             let packed = aurora_prim::te::pack_texture_entry(&te, num_faces);
-            let media_url = obj.media_url.clone();
-            obj.te = Some(Arc::new(te));
-            obj.material_dirty = true;
-            self.send(NetCommand::Build(BuildCmd::SetTextures {
+            self.mcp_send(NetCommand::Build(BuildCmd::SetTextures {
                 handle,
                 local_id,
                 media_url,
                 texture_entry: packed,
-            }));
+            }))?;
+            if let Some(obj) = self.world.objects.get_mut(idx) {
+                obj.te = Some(Arc::new(te));
+                obj.material_dirty = true;
+            }
         }
 
         Ok(ViewerResponse::Json(json!({
@@ -5812,18 +5931,7 @@ impl App {
                 }
             },
         };
-        let experience = if let Some(id) = explicit_experience {
-            id
-        } else if source_code.contains("llRequestExperiencePermissions")
-            || source_code.contains("experience_permissions")
-            || source_code.contains("llSitOnLink")
-            || source_code.contains("llAgentInExperience")
-            || script_name.starts_with("SLC_Ball_Seat")
-        {
-            uuid::uuid!("c464cb46-f477-11e8-9486-fa4c4c716c89")
-        } else {
-            Uuid::nil()
-        };
+        let experience = explicit_experience.unwrap_or_else(Uuid::nil);
 
         let is_lua = matches!(compile, aurora_net::scripts::CompileTarget::Luau);
         if self.world.rlva.has("viewscript") {
@@ -6989,6 +7097,19 @@ impl App {
             let _ = reply_tx.send(Err(McpError::InvalidParams(format!("Inventory item {item_id} not found"))));
             return;
         };
+        if !position.iter().all(|c| c.is_finite()) {
+            let _ = reply_tx.send(Err(McpError::InvalidParams(
+                "position must contain only finite numbers".into(),
+            )));
+            return;
+        }
+        if self.mcp_bridge.is_inventory_item_reserved(&item.id) {
+            let _ = reply_tx.send(Err(McpError::InvalidParams(format!(
+                "inventory item {} is reserved by an in-flight replacement; retry shortly",
+                item.id
+            ))));
+            return;
+        }
         if item.asset_type != 6 && item.inv_type != 6 {
             let type_str = Self::inventory_item_type_str(item.asset_type, item.inv_type);
             let _ = reply_tx.send(Err(McpError::InvalidParams(format!(
@@ -7260,6 +7381,21 @@ impl App {
         let Some(handle) = self.world.main_region else {
             return Err(McpError::NotInWorld);
         };
+        if let Some(rgba) = color {
+            check_finite_arr(rgba, "color")?;
+        }
+        if let Some(r) = repeats {
+            check_finite_arr(r, "repeats")?;
+        }
+        if let Some(o) = offsets {
+            check_finite_arr(o, "offsets")?;
+        }
+        if let Some(rot) = rotation_rad {
+            check_finite_f32(rot, "rotation_rad")?;
+        }
+        if let Some(g) = glow {
+            check_finite_f32(g, "glow")?;
+        }
         let (idx, _) = self.resolve_prim_by_local_id(local_id)?;
         self.check_object_modify_permission(idx)?;
 
@@ -7270,6 +7406,12 @@ impl App {
         // entry may carry 8)
         let faces_here = num_faces.clamp(1, te.faces.len().max(1));
         let target_indices: Vec<usize> = match face {
+            Some(f) if f < -1 => {
+                return Err(McpError::InvalidParams(format!(
+                    "face {f} out of range (-1 for all faces or 0..{})",
+                    faces_here - 1
+                )));
+            }
             Some(f) if f >= 0 && (f as usize) < faces_here => vec![f as usize],
             Some(f) if f >= 0 => {
                 return Err(McpError::InvalidParams(format!(
@@ -7280,52 +7422,9 @@ impl App {
             _ => (0..faces_here).collect(),
         };
 
-        let resolved_texture = texture_id
-            .map(|tex| self.resolve_and_admit_prim_asset(idx, tex, 0, "texture"))
-            .transpose()?;
-        let material_asset = material_id
-            .map(|mat| self.resolve_and_admit_prim_asset(idx, mat, 57, "material"))
-            .transpose()?;
-
-        for &fi in &target_indices {
-            if let Some(tf) = te.faces.get_mut(fi) {
-                if let Some(tex) = resolved_texture {
-                    tf.texture = tex;
-                }
-                if let Some(rgba) = color {
-                    tf.color = rgba;
-                }
-                if let Some([sx, sy]) = repeats {
-                    tf.scale_s = sx;
-                    tf.scale_t = sy;
-                }
-                if let Some([ox, oy]) = offsets {
-                    tf.offset_s = ox;
-                    tf.offset_t = oy;
-                }
-                if let Some(rot) = rotation_rad {
-                    tf.rotation = rot;
-                }
-                if let Some(g) = glow {
-                    tf.glow = g.clamp(0.0, 1.0);
-                }
-                if let Some(bs) = bump_shiny {
-                    let fb_bit = tf.bump_shiny_fullbright & 0x20;
-                    tf.bump_shiny_fullbright = (bs & !0x20) | fb_bit;
-                }
-                if let Some(fb) = fullbright {
-                    if fb {
-                        tf.bump_shiny_fullbright |= 0x20;
-                    } else {
-                        tf.bump_shiny_fullbright &= !0x20;
-                    }
-                }
-            }
-        }
-
-        // Resolve existing legacy materials BEFORE mutating textures so an
-        // uncached face material is fetched without overwriting unrelated
-        // normal/specular maps with defaults.
+        // Resolve existing legacy materials BEFORE admitting any no-copy
+        // inventory assets or mutating textures so an uncached face material
+        // fails cleanly without consuming items or overwriting normal/specular maps.
         let mut resolved_legacy_puts: Option<Vec<(usize, u8, Uuid, crate::scene::legacy_mat::LegacyMaterial)>> = None;
         if let Some(am) = alpha_mode {
             let clamped_mode = am.min(3);
@@ -7377,6 +7476,49 @@ impl App {
             resolved_legacy_puts = Some(puts);
         }
 
+        let resolved_texture = texture_id
+            .map(|tex| self.resolve_and_admit_prim_asset(idx, tex, 0, "texture"))
+            .transpose()?;
+        let material_asset = material_id
+            .map(|mat| self.resolve_and_admit_prim_asset(idx, mat, 57, "material"))
+            .transpose()?;
+
+        for &fi in &target_indices {
+            if let Some(tf) = te.faces.get_mut(fi) {
+                if let Some(tex) = resolved_texture {
+                    tf.texture = tex;
+                }
+                if let Some(rgba) = color {
+                    tf.color = rgba;
+                }
+                if let Some([sx, sy]) = repeats {
+                    tf.scale_s = sx;
+                    tf.scale_t = sy;
+                }
+                if let Some([ox, oy]) = offsets {
+                    tf.offset_s = ox;
+                    tf.offset_t = oy;
+                }
+                if let Some(rot) = rotation_rad {
+                    tf.rotation = rot;
+                }
+                if let Some(g) = glow {
+                    tf.glow = g.clamp(0.0, 1.0);
+                }
+                if let Some(bs) = bump_shiny {
+                    let fb_bit = tf.bump_shiny_fullbright & 0x20;
+                    tf.bump_shiny_fullbright = (bs & !0x20) | fb_bit;
+                }
+                if let Some(fb) = fullbright {
+                    if fb {
+                        tf.bump_shiny_fullbright |= 0x20;
+                    } else {
+                        tf.bump_shiny_fullbright &= !0x20;
+                    }
+                }
+            }
+        }
+
         let te_changed = resolved_texture.is_some()
             || color.is_some()
             || repeats.is_some()
@@ -7387,16 +7529,17 @@ impl App {
             || fullbright.is_some();
         if te_changed {
             let packed = aurora_prim::te::pack_texture_entry(&te, num_faces);
-            let obj = self.world.objects.get_mut(idx).unwrap();
-            let media_url = obj.media_url.clone();
-            obj.te = Some(Arc::new(te));
-            obj.material_dirty = true;
-            self.send(NetCommand::Build(BuildCmd::SetTextures {
+            let media_url = self.world.objects.get(idx).unwrap().media_url.clone();
+            self.mcp_send(NetCommand::Build(BuildCmd::SetTextures {
                 handle,
                 local_id,
                 media_url,
                 texture_entry: packed,
-            }));
+            }))?;
+            if let Some(obj) = self.world.objects.get_mut(idx) {
+                obj.te = Some(Arc::new(te));
+                obj.material_dirty = true;
+            }
         }
 
         if let Some(resolved_puts) = resolved_legacy_puts {
@@ -7736,6 +7879,7 @@ impl App {
             let matched = match match_mode {
                 "exact" => hay == q,
                 "prefix" => hay.starts_with(&q),
+                "glob" | "wildcard" => glob_match(&q, &hay),
                 _ => q.is_empty() || hay.contains(&q),
             };
             if matched {
@@ -8162,6 +8306,16 @@ impl App {
             let _ = reply_tx.send(Err(McpError::NotInWorld));
             return;
         };
+        if face < -1 {
+            let _ = reply_tx.send(Err(McpError::InvalidParams(format!(
+                "face {face} out of range (-1 or >= 0)"
+            ))));
+            return;
+        }
+        if !uv.iter().all(|c| c.is_finite()) || !st.iter().all(|c| c.is_finite()) {
+            let _ = reply_tx.send(Err(McpError::InvalidParams("uv and st must be finite".into())));
+            return;
+        }
         if self.world.rlva_drops_picks() {
             let _ = reply_tx.send(Err(McpError::PermissionDenied(
                 "RLVa restricts interacting with world objects".into(),
@@ -8685,6 +8839,45 @@ impl App {
         }
 
         let mut params = crate::build::particle_editor::Params::default();
+        if let Err(e) = (|| -> Result<(), McpError> {
+            if let Some(v) = start_color {
+                check_finite_arr(v, "start_color")?;
+            }
+            if let Some(v) = end_color {
+                check_finite_arr(v, "end_color")?;
+            }
+            if let Some(v) = start_scale {
+                check_finite_arr(v, "start_scale")?;
+            }
+            if let Some(v) = end_scale {
+                check_finite_arr(v, "end_scale")?;
+            }
+            if let Some(v) = particle_max_age {
+                check_finite_f32(v, "particle_max_age")?;
+            }
+            if let Some(v) = burst_rate {
+                check_finite_f32(v, "burst_rate")?;
+            }
+            if let Some(v) = burst_radius {
+                check_finite_f32(v, "burst_radius")?;
+            }
+            if let Some(v) = burst_speed_min {
+                check_finite_f32(v, "burst_speed_min")?;
+            }
+            if let Some(v) = burst_speed_max {
+                check_finite_f32(v, "burst_speed_max")?;
+            }
+            if let Some(v) = accel {
+                check_finite_arr(v, "accel")?;
+            }
+            if let Some(v) = omega {
+                check_finite_arr(v, "omega")?;
+            }
+            Ok(())
+        })() {
+            let _ = reply_tx.send(Err(e));
+            return;
+        }
         if let Some(pat) = pattern {
             params.pattern = match pat.trim().to_ascii_lowercase().as_str() {
                 "drop" => crate::build::particle_editor::Pattern::Drop,
@@ -9147,20 +9340,23 @@ impl App {
             "hover_up" => Ok(crate::own_motion::ANIM_HOVER_UP),
             "hover_down" => Ok(crate::own_motion::ANIM_HOVER_DOWN),
             "crouch" | "crouchwalk" => Ok(crate::own_motion::ANIM_CROUCHWALK),
-            "wave" => Ok(uuid::uuid!("25680455-83e9-74e3-3b48-18e3845ff8f2")),
-            "bow" => Ok(uuid::uuid!("02061033-0c4a-688a-9238-d06900f3408a")),
-            "clap" => Ok(uuid::uuid!("9b0c1c4e-8ac7-2996-6924-2c67b140637f")),
-            "cheer" => Ok(uuid::uuid!("0092c431-fe6c-5900-520b-04424683058a")),
-            "dance" | "dance1" => Ok(uuid::uuid!("b68a3d7c-deaa-21d1-6fc5-20e718092e78")),
-            "dance2" => Ok(uuid::uuid!("9286e616-1802-0e46-6440-9c114d335a20")),
-            "dance3" => Ok(uuid::uuid!("3004677b-0609-da32-f703-4923b4726a78")),
-            "dance4" => Ok(uuid::uuid!("992b0a10-ff9d-fc40-4217-19416550974b")),
-            "point" => Ok(uuid::uuid!("073dd57d-a2a6-932d-222e-1402a30de3e4")),
-            "shrug" => Ok(uuid::uuid!("7db00ced-350f-4524-7439-f9c3fb477215")),
-            "laugh" => Ok(uuid::uuid!("0370f5a1-79f4-aa44-965b-46fa8091e0a3")),
-            "cry" => Ok(uuid::uuid!("9204271c-a002-d60f-4bfb-6ecde737e29f")),
-            "kiss" => Ok(uuid::uuid!("1e8d9095-a24e-44d3-ab14-46accd63cb17")),
-            "type" | "typing" => Ok(uuid::uuid!("c541c4db-7e65-ced4-00c7-ff204e8f7d63")),
+            "sit" => Ok(uuid::uuid!("1a5fe8ac-a804-8a5d-7cbd-56bd83184568")),
+            "sit_ground" => Ok(crate::world::radar::ANIM_AGENT_SIT_GROUND),
+            // Built-in Second Life animation UUIDs from `gestures/builtins.rs` (llanimationstates.cpp).
+            "wave" | "hello" => Ok(Uuid::from_u128(0x9b29cd61c45b5689ded291756b8d76a9)),
+            "bow" => Ok(Uuid::from_u128(0x82e99230c90614034d9c3889dd98daba)),
+            "clap" => Ok(Uuid::from_u128(0x9b0c1c4e8ac77969149428c874c4f668)),
+            "cheer" | "fist_pump" => Ok(Uuid::from_u128(0x7db00ccdf380f3ee439d61968ec69c8a)),
+            "dance" | "dance1" => Ok(Uuid::from_u128(0xb68a3d7cde9efc87eec8543d787e5b0d)),
+            "dance2" => Ok(Uuid::from_u128(0x928cae18e31d76fd9cc92f55160ff818)),
+            "dance3" => Ok(Uuid::from_u128(0x3004777810ea1af768814db7a3a5a114)),
+            "dance4" => Ok(Uuid::from_u128(0x951469f4c7b2c8189deead7eea8c30b7)),
+            "point" | "point_you" => Ok(Uuid::from_u128(0x0ec952cca61efaa3b27894d1344f016de)),
+            "shrug" => Ok(Uuid::from_u128(0x70ea714f3a97d7421b01590a8fcd1db5)),
+            "laugh" => Ok(Uuid::from_u128(0x18b3a4b5b463bd48e4b671eaac76c515)),
+            "cry" => Ok(Uuid::from_u128(0x92624d3e1068f1aaa5ec8244585193ed)),
+            "kiss" => Ok(Uuid::from_u128(0x1e8d90cca84ee135884c7c82c8b03a14)),
+            "type" | "typing" => Ok(crate::world::radar::ANIM_AGENT_TYPE),
             other => Err(McpError::InvalidParams(format!(
                 "unknown animation name or invalid UUID: '{other}'"
             ))),
@@ -10399,12 +10595,16 @@ mod tests {
 
     #[test]
     fn animation_uuid_resolution_and_defaults() {
-        let wave = uuid::uuid!("25680455-83e9-74e3-3b48-18e3845ff8f2");
+        let wave = Uuid::from_u128(0x9b29cd61c45b5689ded291756b8d76a9);
         let stand = crate::own_motion::ANIM_STAND;
         let walk = crate::own_motion::ANIM_WALK;
         assert_eq!(walk, uuid::uuid!("6ed24bd8-91aa-4b12-ccc7-c97c857ab4e0"));
         assert_eq!(stand, uuid::uuid!("2408fe9e-df1d-1d7d-f4ff-1384fa7b350f"));
         assert_ne!(wave, stand);
+        assert!(crate::gestures::builtins::ANIMATIONS.iter().any(|(_, id)| *id == wave));
+        assert!(super::glob_match("/main_view/*/upload", "/main_view/floater/upload"));
+        assert!(super::glob_match("btn_?", "btn_1"));
+        assert!(!super::glob_match("btn_?", "btn_12"));
     }
 
     #[test]

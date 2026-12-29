@@ -295,7 +295,7 @@ mod tests {
         let camera = Camera::default();
         let start = world.agent.position;
         let target = start + Vec3::new(10.0, 0.0, 0.0);
-        let mut pilot = AutoPilot::start(start, target, false, Instant::now());
+        let mut pilot = AutoPilot::start(start, target, false, false, Instant::now());
         let step = pilot.step(start, world.agent.yaw, 1.0 / 30.0);
 
         let mut controls = world.agent.controls(&MoveInput::default(), &camera, 128.0);
