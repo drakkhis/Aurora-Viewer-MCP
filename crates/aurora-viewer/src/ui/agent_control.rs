@@ -83,6 +83,7 @@ fn localized_approval_summary(reason: &ApprovalReason) -> String {
         ApprovalReason::ViewerLogin => aurora_i18n::tr!("agent-control-reason-viewer-login").into(),
         ApprovalReason::ViewerShutdown => aurora_i18n::tr!("agent-control-reason-viewer-shutdown").into(),
         ApprovalReason::ObjectDelete => aurora_i18n::tr!("agent-control-reason-object-delete").into(),
+        ApprovalReason::SocialOfferAccept => aurora_i18n::tr!("agent-control-reason-social-offer-accept").into(),
     }
 }
 

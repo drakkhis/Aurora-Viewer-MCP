@@ -233,7 +233,9 @@ pub fn rate_bucket_for(req: &ViewerRequest) -> Option<RateBucket> {
         | ViewerRequest::ParcelAccessListModify { .. }
         | ViewerRequest::ParcelSetMusic { .. }
         | ViewerRequest::ParcelSetProperties { .. } => Some(RateBucket::ParcelAdmin),
-        ViewerRequest::EconomyPayAvatar { .. } | ViewerRequest::EconomyPayObject { .. } => Some(RateBucket::Payment),
+        ViewerRequest::EconomyPayAvatar { .. }
+        | ViewerRequest::EconomyPayObject { .. }
+        | ViewerRequest::SocialOfferRespond { accept: true, .. } => Some(RateBucket::Payment),
         ViewerRequest::LslWriteAndCompile { .. } => Some(RateBucket::ScriptCompile),
         ViewerRequest::ObjectTouch { .. } => Some(RateBucket::Touch),
         _ => None,

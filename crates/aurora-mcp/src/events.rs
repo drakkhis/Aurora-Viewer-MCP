@@ -276,6 +276,16 @@ impl EventBus {
         now: Instant,
         initial_cursor: u64,
     ) -> Result<&'a mut SessionSub, McpError> {
+        if session_id != "default"
+            && st
+                .terminated_sessions
+                .get(session_id)
+                .is_some_and(|at| now.duration_since(*at) < SESSION_IDLE_TTL)
+        {
+            return Err(McpError::PermissionDenied(format!(
+                "MCP session '{session_id}' has been terminated"
+            )));
+        }
         if !st.sessions.contains_key(session_id) {
             if st.sessions.len() >= MAX_SESSIONS {
                 let active_sse = &st.active_sse;

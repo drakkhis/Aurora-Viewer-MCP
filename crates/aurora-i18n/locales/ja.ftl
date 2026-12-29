@@ -17519,6 +17519,7 @@ agent-control-reason-prim-delete = インワールドのプリムを削除
 agent-control-reason-viewer-login = ビューアーのログインを開始
 agent-control-reason-viewer-shutdown = Auroraビューアを終了
 agent-control-reason-object-delete = インワールドのオブジェクトを削除
+agent-control-reason-social-offer-accept = 受信したソーシャルオファー（テレポート、フレンド、グループ招待）を承諾
 mcp-teleport-offer-default = こちらへテレポートしてください。
 mcp-teleport-request-default = そちらへテレポートしてもよいですか？
 agent-control-working = { $agent }がビューアーを使用中

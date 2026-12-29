@@ -36,7 +36,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 
 fn safe_temp_root(dir: &Path) -> Option<PathBuf> {
     let meta = std::fs::symlink_metadata(dir).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if meta.file_type().is_symlink() || crate::audit::is_reparse_point_meta(&meta) || !meta.is_dir() {
         return None;
     }
     #[cfg(unix)]
@@ -48,10 +48,16 @@ fn safe_temp_root(dir: &Path) -> Option<PathBuf> {
             return None;
         }
     }
+    #[cfg(windows)]
+    {
+        if !crate::audit::windows_perms::is_dir_owned_by_current_user(dir) {
+            return None;
+        }
+    }
     std::fs::canonicalize(dir).ok()
 }
 
-fn collect_allowed_roots() -> Vec<PathBuf> {
+pub fn collect_allowed_roots() -> Vec<PathBuf> {
     let mut allowed_roots: Vec<PathBuf> = Vec::new();
     if let Ok(cwd) = std::env::current_dir()
         && let Ok(c) = std::fs::canonicalize(cwd)
@@ -59,7 +65,9 @@ fn collect_allowed_roots() -> Vec<PathBuf> {
         allowed_roots.push(c);
     }
     let capture_dir = crate::vision::capture_output_dir();
-    if let Ok(c) = std::fs::canonicalize(&capture_dir) {
+    if let Some(c) = safe_temp_root(&capture_dir)
+        && !allowed_roots.contains(&c)
+    {
         allowed_roots.push(c);
     }
     for sub in ["aurora-mcp-captures", "aurora-live-mesh"] {
@@ -83,10 +91,10 @@ fn collect_allowed_roots() -> Vec<PathBuf> {
 }
 
 /// Opens `canonical_path` as a regular file inside `allowed_roots` without
-/// following symlinks or blocking on FIFOs/devices (`O_NOFOLLOW | O_NONBLOCK`
-/// on Unix), verifying `fstat` regular-file status, size bound, and inode
-/// identity against the validated path.
-pub(crate) fn open_confined_regular_file(
+/// following symlinks/reparse points or blocking on FIFOs/devices (`O_NOFOLLOW | O_NONBLOCK`
+/// on Unix, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows), verifying `fstat` regular-file
+/// status, size bound, and post-open identity against the validated path.
+pub fn open_confined_regular_file(
     canonical_path: &Path,
     allowed_roots: &[PathBuf],
     max_bytes: Option<u64>,
@@ -100,28 +108,39 @@ pub(crate) fn open_confined_regular_file(
 
     let pre_lmeta =
         std::fs::symlink_metadata(canonical_path).map_err(|e| McpError::InvalidParams(format!("cannot stat '{display_path}': {e}")))?;
-    if pre_lmeta.file_type().is_symlink() {
+    if pre_lmeta.file_type().is_symlink() || crate::audit::is_reparse_point_meta(&pre_lmeta) {
         return Err(McpError::PermissionDenied(format!("refusing to open symlink '{display_path}'")));
     }
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = opts.open(canonical_path).map_err(|e| {
-        #[cfg(unix)]
-        let is_symlink_loop = e.raw_os_error() == Some(libc::ELOOP);
-        #[cfg(not(unix))]
-        let is_symlink_loop = false;
-        if is_symlink_loop || e.kind() == std::io::ErrorKind::PermissionDenied {
+    #[cfg(windows)]
+    let file = crate::audit::windows_perms::open_readonly_no_reparse(canonical_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
             McpError::PermissionDenied(format!("cannot open '{display_path}': {e}"))
         } else {
             McpError::InvalidParams(format!("cannot open '{display_path}': {e}"))
         }
     })?;
+    #[cfg(not(windows))]
+    let file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        opts.open(canonical_path).map_err(|e| {
+            #[cfg(unix)]
+            let is_symlink_loop = e.raw_os_error() == Some(libc::ELOOP);
+            #[cfg(not(unix))]
+            let is_symlink_loop = false;
+            if is_symlink_loop || e.kind() == std::io::ErrorKind::PermissionDenied {
+                McpError::PermissionDenied(format!("cannot open '{display_path}': {e}"))
+            } else {
+                McpError::InvalidParams(format!("cannot open '{display_path}': {e}"))
+            }
+        })?
+    };
 
     let fmeta = file
         .metadata()
@@ -136,6 +155,23 @@ pub(crate) fn open_confined_regular_file(
         let lmeta =
             std::fs::symlink_metadata(canonical_path).map_err(|e| McpError::InvalidParams(format!("cannot stat '{display_path}': {e}")))?;
         if lmeta.file_type().is_symlink() || lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err(McpError::PermissionDenied(format!(
+                "path '{display_path}' changed concurrently during open"
+            )));
+        }
+    }
+    #[cfg(windows)]
+    {
+        crate::audit::windows_perms::verify_handle_identity(&file, canonical_path)
+            .map_err(|e| McpError::PermissionDenied(format!("path '{display_path}' failed handle verification: {e}")))?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let lmeta =
+            std::fs::symlink_metadata(canonical_path).map_err(|e| McpError::InvalidParams(format!("cannot stat '{display_path}': {e}")))?;
+        let post_canon = std::fs::canonicalize(canonical_path)
+            .map_err(|e| McpError::PermissionDenied(format!("cannot re-verify '{display_path}': {e}")))?;
+        if lmeta.file_type().is_symlink() || post_canon != canonical_path {
             return Err(McpError::PermissionDenied(format!(
                 "path '{display_path}' changed concurrently during open"
             )));
@@ -545,14 +581,19 @@ fn inspect_collada(bytes: &[u8], path: &Path, sha256: &str) -> Result<Value, Mcp
 }
 
 fn inspect_texture(bytes: &[u8], path: &Path, sha256: &str, ext: &str) -> Result<Value, McpError> {
-    let img = if ext.eq_ignore_ascii_case("tga") {
-        image::load_from_memory_with_format(bytes, image::ImageFormat::Tga)
+    use image::ImageDecoder;
+    let reader = if ext.eq_ignore_ascii_case("tga") {
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Tga)
     } else {
-        image::load_from_memory(bytes)
-    }
-    .map_err(|e| McpError::InvalidParams(format!("cannot decode image: {e}")))?;
-    let width = img.width();
-    let height = img.height();
+        image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| McpError::InvalidParams(format!("cannot detect image format: {e}")))?
+    };
+    let decoder = reader
+        .into_decoder()
+        .map_err(|e| McpError::InvalidParams(format!("cannot decode image metadata: {e}")))?;
+    let (width, height) = decoder.dimensions();
+    let color_type = format!("{:?}", decoder.color_type());
     let is_pot = width.is_power_of_two() && height.is_power_of_two();
     let mut warnings = Vec::new();
     if !is_pot {
@@ -574,7 +615,7 @@ fn inspect_texture(bytes: &[u8], path: &Path, sha256: &str, ext: &str) -> Result
         "width": width,
         "height": height,
         "power_of_two": is_pot,
-        "color_type": format!("{:?}", img.color()),
+        "color_type": color_type,
         "warnings": warnings,
     }))
 }

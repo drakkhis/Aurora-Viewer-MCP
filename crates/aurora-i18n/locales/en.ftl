@@ -17795,6 +17795,7 @@ agent-control-reason-prim-delete = Delete in-world prims
 agent-control-reason-viewer-login = Initiate viewer login
 agent-control-reason-viewer-shutdown = Shut down Aurora Viewer
 agent-control-reason-object-delete = Delete / derez in-world object
+agent-control-reason-social-offer-accept = Accept incoming social offer (lure, friend, or group invite)
 agent-control-working = { $agent } is using the viewer
 agent-control-left = { $minutes } min left
 agent-control-take-back = Take back

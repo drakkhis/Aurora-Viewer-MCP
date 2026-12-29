@@ -50,9 +50,23 @@ pub fn capture_output_dir() -> PathBuf {
     } else if let Some(home) = std::env::var_os("HOME").filter(|d| !d.is_empty()) {
         PathBuf::from(home).join(".cache").join("aurora").join("mcp-captures")
     } else {
-        std::env::temp_dir().join("aurora-mcp-captures")
+        #[cfg(unix)]
+        {
+            // SAFETY: `geteuid` is always safe to call and has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            std::env::temp_dir().join(format!("aurora-mcp-captures-{uid}"))
+        }
+        #[cfg(windows)]
+        {
+            let sid = crate::audit::windows_perms::user_sid().unwrap_or_else(|_| "user".to_owned());
+            std::env::temp_dir().join(format!("aurora-mcp-captures-{sid}"))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            std::env::temp_dir().join("aurora-mcp-captures")
+        }
     };
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = crate::audit::create_user_only_dir(&dir);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -61,12 +75,13 @@ pub fn capture_output_dir() -> PathBuf {
     dir
 }
 
-/// Writes `bytes` to `path` with owner-only (`0o600`) permissions on Unix,
-/// unlinking any pre-existing file first so symlinks cannot be followed.
+/// Writes `bytes` to `path` with owner-only (`0o600` on Unix, protected user-only
+/// DACL on Windows) permissions, unlinking any pre-existing file first so symlinks
+/// and reparse points cannot be followed.
 pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        crate::audit::create_user_only_dir(dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -74,14 +89,20 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<(
         }
     }
     let _ = std::fs::remove_file(path);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+    #[cfg(windows)]
+    let mut file = crate::audit::windows_perms::create_user_only_new_file(path)?;
     #[cfg(unix)]
-    {
+    let mut file = {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
     file.flush()
 }

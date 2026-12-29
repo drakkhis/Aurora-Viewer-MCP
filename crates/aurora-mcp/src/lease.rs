@@ -62,6 +62,7 @@ impl From<LeaseSnapshot> for PublicLeaseSnapshot {
 
 struct ActiveLease {
     lease_id: String,
+    session_id: String,
     owner: String,
     purpose: String,
     ttl: Duration,
@@ -79,10 +80,10 @@ struct ActiveLease {
 enum HolderMatch {
     /// Not the holder.
     No,
-    /// Presented the lease's id.
+    /// Presented the lease's id from the bound transport session.
     ById,
-    /// Same owner, no id, and the lease sat idle for IDLE_RESUME_SECONDS:
-    /// resumed under a fresh id, so the lost one stops working.
+    /// Same session and owner, empty/missing id, and the lease sat idle for
+    /// IDLE_RESUME_SECONDS: resumed under a fresh id, so the lost one stops working.
     IdleResume,
 }
 
@@ -91,10 +92,16 @@ impl ActiveLease {
         now >= self.expires_at
     }
 
-    fn holder_match(&self, owner: &str, lease_id: Option<&str>, now: Instant) -> HolderMatch {
+    fn holder_match(&self, session_id: &str, owner: &str, lease_id: Option<&str>, now: Instant) -> HolderMatch {
+        if self.session_id != session_id {
+            return HolderMatch::No;
+        }
         if lease_id.is_some_and(|id| !id.is_empty() && id == self.lease_id) {
             HolderMatch::ById
-        } else if self.owner == owner && now.duration_since(self.last_used) >= Duration::from_secs(IDLE_RESUME_SECONDS) {
+        } else if lease_id.is_none_or(str::is_empty)
+            && self.owner == owner
+            && now.duration_since(self.last_used) >= Duration::from_secs(IDLE_RESUME_SECONDS)
+        {
             HolderMatch::IdleResume
         } else {
             HolderMatch::No
@@ -128,13 +135,21 @@ pub enum HumanMode {
 }
 
 impl HumanMode {
-    /// AURORA_MCP_HUMAN_MODE=ask|auto|hold; Auto when unset, the behaviour
-    /// before the queue existed.
+    /// AURORA_MCP_HUMAN_MODE=ask|auto|hold (case-insensitive); Auto when unset
+    /// or empty; fails closed to Hold on any unrecognized value.
     pub fn from_env() -> Self {
-        match std::env::var("AURORA_MCP_HUMAN_MODE").as_deref().map(str::trim) {
-            Ok("ask") => Self::Ask,
-            Ok("hold") => Self::Hold,
-            _ => Self::Auto,
+        let Ok(raw) = std::env::var("AURORA_MCP_HUMAN_MODE") else {
+            return Self::Auto;
+        };
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "" | "auto" => Self::Auto,
+            "ask" => Self::Ask,
+            "hold" => Self::Hold,
+            other => {
+                log::error!("aurora-mcp: unrecognized AURORA_MCP_HUMAN_MODE '{other}'; failing closed to Hold");
+                Self::Hold
+            }
         }
     }
 }
@@ -147,6 +162,14 @@ const APPROVAL_VALID: Duration = Duration::from_secs(120);
 pub const NOT_NOW_FOR: Duration = Duration::from_secs(300);
 /// A waiter that has not asked again for this long has given up.
 const WAITER_STALE: Duration = Duration::from_secs(120);
+const MAX_LEASE_WAITERS: usize = 64;
+const MAX_NOT_NOW_ENTRIES: usize = 256;
+const MAX_OWNER_CHARS: usize = 128;
+const MAX_PURPOSE_CHARS: usize = 512;
+
+fn clamp_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
 
 struct Waiter {
     owner: String,
@@ -253,6 +276,19 @@ fn push_rollback_dedup(list: &mut Vec<RollbackAction>, action: RollbackAction) {
     }
 }
 
+/// Merges two rollback lists keeping the older pre-lease snapshot whenever both
+/// touch the same setting/camera/environment/poser/voice slot.
+pub(crate) fn merge_rollbacks_oldest_first(older: Vec<RollbackAction>, newer: Vec<RollbackAction>) -> Vec<RollbackAction> {
+    let mut combined = Vec::with_capacity(older.len() + newer.len());
+    for action in older {
+        push_rollback_dedup(&mut combined, action);
+    }
+    for action in newer {
+        push_rollback_dedup(&mut combined, action);
+    }
+    combined
+}
+
 pub struct LeaseManager {
     inner: Mutex<LeaseInner>,
     shared: Mutex<Shared>,
@@ -326,25 +362,28 @@ impl LeaseManager {
         self.has_lease.load(Ordering::Acquire) || self.has_shared_ui.load(Ordering::Acquire)
     }
 
+    /// Current human control mode (`Ask`, `Auto`, or `Hold`).
+    pub fn mode(&self) -> HumanMode {
+        self.shared.lock().mode
+    }
+
     /// Drains rollbacks from an expired active lease (if any) together with any
-    /// previously queued pending rollbacks, for periodic viewer maintenance.
-    /// Returns `(lease_expired, actions)`.
+    /// previously queued pending rollbacks, preserving older pending snapshots
+    /// first, for periodic viewer maintenance. Returns `(lease_expired, actions)`.
     pub fn drain_expired_and_pending_rollbacks(&self) -> (bool, Vec<RollbackAction>) {
         let mut guard = self.inner.lock();
         let now = Instant::now();
         let mut expired_taken = false;
-        let mut combined = Vec::new();
+        let older = std::mem::take(&mut guard.pending_rollbacks);
+        let mut newer = Vec::new();
         if guard.active.as_ref().is_some_and(|l| l.is_expired(now))
             && let Some(expired) = guard.active.take()
         {
             expired_taken = true;
-            for action in expired.rollbacks.into_iter().rev() {
-                push_rollback_dedup(&mut combined, action);
-            }
+            newer = expired.rollbacks;
+            newer.reverse();
         }
-        for action in guard.pending_rollbacks.drain(..) {
-            push_rollback_dedup(&mut combined, action);
-        }
+        let combined = merge_rollbacks_oldest_first(older, newer);
         self.sync_has_lease(&guard, now);
         (expired_taken, combined)
     }
@@ -374,14 +413,8 @@ impl LeaseManager {
             return;
         }
         let mut guard = self.inner.lock();
-        let mut combined = Vec::with_capacity(actions.len() + guard.pending_rollbacks.len());
-        for a in actions {
-            push_rollback_dedup(&mut combined, a);
-        }
-        for a in guard.pending_rollbacks.drain(..) {
-            push_rollback_dedup(&mut combined, a);
-        }
-        guard.pending_rollbacks = combined;
+        let existing = std::mem::take(&mut guard.pending_rollbacks);
+        guard.pending_rollbacks = merge_rollbacks_oldest_first(actions, existing);
     }
 
     pub fn has_pending_rollbacks(&self) -> bool {
@@ -391,43 +424,35 @@ impl LeaseManager {
     /// Acquire or renew a control lease, taking turns with other agents and
     /// with the person at the viewer (`HumanMode`).
     ///
-    /// The holder renewing (same `owner` or `lease_id`) is granted at once.
-    /// Otherwise the agent joins the queue (when `wait`) and is answered
-    /// `Waiting` until it is first in line, the viewer is free and, in Ask
-    /// mode, the person allowed it or did not answer for ASK_TIMEOUT. A
-    /// waiter keeps its place by asking again.
+    /// The holder renewing (same `session_id` + `lease_id`, or idle resume with
+    /// same `session_id` + `owner` and empty/missing `lease_id`) is granted at
+    /// once unless `HumanMode::Hold` is active.
     pub fn acquire_turn(
         &self,
+        session_id: &str,
         owner: &str,
         purpose: &str,
         ttl_seconds: u64,
         existing_lease_id: Option<&str>,
         wait: bool,
     ) -> Result<AcquireOutcome, McpError> {
-        let owner = if owner.trim().is_empty() { "mcp-agent" } else { owner.trim() };
+        let owner_owned = {
+            let trimmed = owner.trim();
+            if trimmed.is_empty() {
+                "mcp-agent".to_owned()
+            } else {
+                clamp_chars(trimmed, MAX_OWNER_CHARS)
+            }
+        };
+        let owner = owner_owned.as_str();
+        let purpose_owned = clamp_chars(purpose.trim(), MAX_PURPOSE_CHARS);
+        let purpose = purpose_owned.as_str();
         let now = Instant::now();
         let ttl_secs = ttl_seconds.clamp(1, MAX_LEASE_SECONDS);
         // Enforce strict lock ordering (shared -> inner) across all transitions
         // so human_take_back cannot interleave between checking mode/approval
         // and installing the active lease.
         let mut sh = self.lock_shared();
-        // The holder renewing its own active lease succeeds immediately.
-        {
-            let mut guard = self.inner.lock();
-            if guard
-                .active
-                .as_ref()
-                .filter(|l| !l.is_expired(now))
-                .is_some_and(|active| active.holder_match(owner, existing_lease_id, now) != HolderMatch::No)
-            {
-                let (snap, rb) = self.acquire_with_guard(&mut guard, owner, purpose, ttl_secs, existing_lease_id, now)?;
-                sh.queue.retain(|w| w.owner != owner);
-                if sh.asking.as_ref().is_some_and(|(o, _)| o == owner) {
-                    sh.asking = None;
-                }
-                return Ok(AcquireOutcome::Granted(snap, rb));
-            }
-        }
         sh.queue.retain(|w| now.duration_since(w.last_seen) < WAITER_STALE);
         sh.not_now.retain(|_, at| now.duration_since(*at) < NOT_NOW_FOR);
         if sh
@@ -437,12 +462,68 @@ impl LeaseManager {
         {
             sh.approved = None;
         }
+        // Hold blocks ALL acquires and renewals before any renewal fast-path.
+        if sh.mode == HumanMode::Hold {
+            if let Some(w) = sh.queue.iter_mut().find(|w| w.owner == owner) {
+                w.last_seen = now;
+                w.purpose = purpose.to_owned();
+                w.ttl_secs = ttl_secs;
+            } else if wait && sh.queue.len() < MAX_LEASE_WAITERS {
+                sh.queue.push(Waiter {
+                    owner: owner.to_owned(),
+                    purpose: purpose.to_owned(),
+                    ttl_secs,
+                    since: now,
+                    last_seen: now,
+                });
+            }
+            let position = sh.queue.iter().position(|w| w.owner == owner).map_or(0, |i| i + 1);
+            return if wait {
+                Ok(AcquireOutcome::Waiting(Waiting {
+                    reason: "held_by_human".to_owned(),
+                    position,
+                    holder: Some("the person at the viewer (Hold)".to_owned()),
+                    holder_purpose: Some(String::new()),
+                    holder_remaining_secs: Some(0),
+                    retry_after_secs: 30,
+                }))
+            } else {
+                Err(McpError::LeaseConflict {
+                    holder: "the person at the viewer (Hold)".to_owned(),
+                    remaining_secs: 0,
+                })
+            };
+        }
+        // The holder renewing its own active lease succeeds immediately.
+        {
+            let mut guard = self.inner.lock();
+            if guard
+                .active
+                .as_ref()
+                .filter(|l| !l.is_expired(now))
+                .is_some_and(|active| active.holder_match(session_id, owner, existing_lease_id, now) != HolderMatch::No)
+            {
+                let (snap, rb) = self.acquire_with_guard(&mut guard, session_id, owner, purpose, ttl_secs, existing_lease_id, now)?;
+                sh.queue.retain(|w| w.owner != owner);
+                if sh.asking.as_ref().is_some_and(|(o, _)| o == owner) {
+                    sh.asking = None;
+                }
+                return Ok(AcquireOutcome::Granted(snap, rb));
+            }
+        }
         // keep (or take) a place in the queue
         if let Some(w) = sh.queue.iter_mut().find(|w| w.owner == owner) {
             w.last_seen = now;
             w.purpose = purpose.to_owned();
             w.ttl_secs = ttl_secs;
         } else if wait || sh.mode == HumanMode::Ask {
+            if sh.queue.len() >= MAX_LEASE_WAITERS {
+                return Err(McpError::RateLimited {
+                    category: "control_acquire".into(),
+                    retry_after_ms: 5_000,
+                    detail: format!("control queue capacity ({MAX_LEASE_WAITERS}) reached"),
+                });
+            }
             sh.queue.push(Waiter {
                 owner: owner.to_owned(),
                 purpose: purpose.to_owned(),
@@ -477,14 +558,6 @@ impl LeaseManager {
                 remaining_secs: left,
             })
         };
-        if sh.mode == HumanMode::Hold {
-            let h = Some(("the person at the viewer (Hold)".to_owned(), String::new(), 0));
-            return if wait {
-                Ok(AcquireOutcome::Waiting(waiting("held_by_human", 30, &h)))
-            } else {
-                busy(&h)
-            };
-        }
         if holder.is_some() {
             let retry = holder.as_ref().map_or(10, |h| h.2.clamp(5, 30));
             return if wait {
@@ -524,6 +597,11 @@ impl LeaseManager {
             let unanswered = now.duration_since(since) >= ASK_TIMEOUT;
             if !approved && unanswered && sh.ask_deny_on_timeout {
                 sh.asking = None;
+                if sh.not_now.len() >= MAX_NOT_NOW_ENTRIES
+                    && let Some(oldest) = sh.not_now.iter().min_by_key(|(_, at)| *at).map(|(k, _)| k.clone())
+                {
+                    sh.not_now.remove(&oldest);
+                }
                 sh.not_now.insert(owner.to_owned(), now);
                 if wait {
                     if let Some(i) = sh.queue.iter().position(|w| w.owner == owner) {
@@ -545,7 +623,7 @@ impl LeaseManager {
         }
         // Granted atomically while still holding `sh` (shared -> inner).
         let mut guard = self.inner.lock();
-        let (snap, rb) = self.acquire_with_guard(&mut guard, owner, purpose, ttl_secs, existing_lease_id, now)?;
+        let (snap, rb) = self.acquire_with_guard(&mut guard, session_id, owner, purpose, ttl_secs, existing_lease_id, now)?;
         sh.queue.retain(|w| w.owner != owner);
         sh.asking = None;
         sh.approved = None;
@@ -605,8 +683,15 @@ impl LeaseManager {
 
     /// The person said Not now: `owner` waits NOT_NOW_FOR, behind the others.
     pub fn human_not_now(&self, owner: &str) {
+        let now = Instant::now();
         let mut sh = self.lock_shared();
-        sh.not_now.insert(owner.to_owned(), Instant::now());
+        sh.not_now.retain(|_, at| now.duration_since(*at) < NOT_NOW_FOR);
+        if sh.not_now.len() >= MAX_NOT_NOW_ENTRIES
+            && let Some(oldest) = sh.not_now.iter().min_by_key(|(_, at)| *at).map(|(k, _)| k.clone())
+        {
+            sh.not_now.remove(&oldest);
+        }
+        sh.not_now.insert(owner.to_owned(), now);
         if sh.asking.as_ref().is_some_and(|(o, _)| o == owner) {
             sh.asking = None;
         }
@@ -616,26 +701,27 @@ impl LeaseManager {
         }
     }
 
-    /// The person took the viewer back: the lease ends now (its rollbacks are
-    /// returned to apply), any pending ask/approval is cleared, and the mode
-    /// becomes Hold until they change it.
+    /// The person took the viewer back: the lease ends now (its rollbacks and
+    /// any older pending rollbacks are returned oldest-first to apply), any
+    /// pending ask/approval is cleared, and the mode becomes Hold until changed.
     pub fn human_take_back(&self) -> Vec<RollbackAction> {
         let mut sh = self.lock_shared();
         sh.mode = HumanMode::Hold;
         sh.asking = None;
         sh.approved = None;
-        let taken = {
+        let (older, taken) = {
             let mut guard = self.inner.lock();
+            let older = std::mem::take(&mut guard.pending_rollbacks);
             let taken = guard.active.take();
             self.sync_has_lease(&guard, Instant::now());
-            taken
+            (older, taken)
         };
         drop(sh);
-        taken.map_or_else(Vec::new, |l| {
-            let mut rb = l.rollbacks;
-            rb.reverse();
-            rb
-        })
+        let newer = taken.map_or_else(Vec::new, |mut l| {
+            l.rollbacks.reverse();
+            l.rollbacks
+        });
+        merge_rollbacks_oldest_first(older, newer)
     }
 
     pub fn set_mode(&self, mode: HumanMode) {
@@ -655,11 +741,9 @@ impl LeaseManager {
     }
 
     /// Acquire or renew a control lease at once (no queue, no asking).
-    ///
-    /// If the same `owner` (or matching `lease_id`) already holds the active
-    /// lease, its TTL is extended while preserving the existing rollback stack.
     pub fn acquire(
         &self,
+        session_id: &str,
         owner: impl Into<String>,
         purpose: &str,
         ttl_seconds: u64,
@@ -668,23 +752,29 @@ impl LeaseManager {
         let owner = owner.into();
         let now = Instant::now();
         let mut guard = self.inner.lock();
-        self.acquire_with_guard(&mut guard, &owner, purpose, ttl_seconds, existing_lease_id, now)
+        self.acquire_with_guard(&mut guard, session_id, &owner, purpose, ttl_seconds, existing_lease_id, now)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn acquire_with_guard(
         &self,
         guard: &mut LeaseInner,
+        session_id: &str,
         owner: &str,
         purpose: &str,
         ttl_seconds: u64,
         existing_lease_id: Option<&str>,
         now: Instant,
     ) -> Result<(LeaseSnapshot, Vec<RollbackAction>), McpError> {
-        let owner = if owner.trim().is_empty() {
-            "mcp-agent".to_owned()
-        } else {
-            owner.trim().to_owned()
+        let owner = {
+            let trimmed = owner.trim();
+            if trimmed.is_empty() {
+                "mcp-agent".to_owned()
+            } else {
+                clamp_chars(trimmed, MAX_OWNER_CHARS)
+            }
         };
+        let purpose = clamp_chars(purpose.trim(), MAX_PURPOSE_CHARS);
         let ttl_secs = ttl_seconds.clamp(1, MAX_LEASE_SECONDS);
         let ttl = Duration::from_secs(ttl_secs);
         let expires_unix_ms = SystemTime::now()
@@ -697,12 +787,13 @@ impl LeaseManager {
         if guard.active.as_ref().is_some_and(|l| l.is_expired(now))
             && let Some(mut expired) = guard.active.take()
         {
+            let older = std::mem::take(&mut guard.pending_rollbacks);
             expired.rollbacks.reverse();
-            expired_rollbacks = expired.rollbacks;
+            expired_rollbacks = merge_rollbacks_oldest_first(older, expired.rollbacks);
         }
 
         if let Some(active) = guard.active.as_mut() {
-            match active.holder_match(&owner, existing_lease_id, now) {
+            match active.holder_match(session_id, &owner, existing_lease_id, now) {
                 HolderMatch::No => {
                     let remaining = active.expires_at.saturating_duration_since(now).as_secs();
                     return Err(McpError::LeaseConflict {
@@ -719,7 +810,7 @@ impl LeaseManager {
             active.last_used = now;
             active.ttl = ttl;
             if !purpose.is_empty() {
-                active.purpose = purpose.to_owned();
+                active.purpose = purpose;
             }
             active.expires_at = now + ttl;
             active.expires_at_unix_ms = expires_unix_ms;
@@ -728,8 +819,9 @@ impl LeaseManager {
 
         let lease = ActiveLease {
             lease_id: Uuid::new_v4().to_string(),
+            session_id: session_id.to_owned(),
             owner,
-            purpose: purpose.to_owned(),
+            purpose,
             ttl,
             expires_at: now + ttl,
             expires_at_unix_ms: expires_unix_ms,
@@ -743,27 +835,31 @@ impl LeaseManager {
         Ok((snap, expired_rollbacks))
     }
 
-    /// Release the active control lease and return its rollback stack in LIFO
-    /// restoration order.
-    pub fn release(&self, lease_id: Option<&str>) -> Result<(Option<LeaseSnapshot>, Vec<RollbackAction>), McpError> {
+    /// Release the active control lease and return its rollback stack (folded
+    /// after any older pending rollbacks) in LIFO restoration order.
+    pub fn release(&self, session_id: &str, lease_id: Option<&str>) -> Result<(Option<LeaseSnapshot>, Vec<RollbackAction>), McpError> {
         let mut guard = self.inner.lock();
         let now = Instant::now();
         let Some(active) = guard.active.as_ref() else {
             self.sync_has_lease(&guard, now);
             return Ok((None, Vec::new()));
         };
-        if !active.is_expired(now) && !lease_id.is_some_and(|id| !id.is_empty() && id == active.lease_id) {
+        if !active.is_expired(now)
+            && !(active.session_id == session_id && lease_id.is_some_and(|id| !id.is_empty() && id == active.lease_id))
+        {
             return Err(McpError::LeaseConflict {
                 holder: active.owner.clone(),
                 remaining_secs: active.expires_at.saturating_duration_since(now).as_secs(),
             });
         }
+        let older = std::mem::take(&mut guard.pending_rollbacks);
         let released = guard.active.take().expect("checked active lease");
         self.sync_has_lease(&guard, now);
         let snap = released.snapshot(now);
-        let mut rollbacks = released.rollbacks;
-        rollbacks.reverse();
-        Ok((Some(snap), rollbacks))
+        let mut newer = released.rollbacks;
+        newer.reverse();
+        let combined = merge_rollbacks_oldest_first(older, newer);
+        Ok((Some(snap), combined))
     }
 
     /// Inspect current lease state without mutating it.
@@ -785,9 +881,56 @@ impl LeaseManager {
         guard.active.as_ref().is_some_and(|l| !l.is_expired(now) && l.lease_id == lease_id)
     }
 
+    /// True iff `lease_id` matches the currently active, non-expired lease for `session_id`.
+    pub fn is_lease_active_for_session(&self, session_id: &str, lease_id: &str) -> bool {
+        if lease_id.is_empty() {
+            return false;
+        }
+        let guard = self.inner.lock();
+        let now = Instant::now();
+        self.sync_has_lease(&guard, now);
+        guard
+            .active
+            .as_ref()
+            .is_some_and(|l| !l.is_expired(now) && l.session_id == session_id && l.lease_id == lease_id)
+    }
+
+    /// Read-only lease check used before queuing supervised approvals (or live dry-runs)
+    /// so unleased / held callers cannot spam the human approval queue.
+    pub fn check_lease_for_approval(&self, session_id: &str, lease_id: Option<&str>) -> Result<(), McpError> {
+        let now = Instant::now();
+        let sh = self.lock_shared();
+        if sh.mode == HumanMode::Hold {
+            return Err(McpError::LeaseConflict {
+                holder: "the person at the viewer (Hold)".to_owned(),
+                remaining_secs: 0,
+            });
+        }
+        let guard = self.inner.lock();
+        if let Some(active) = guard.active.as_ref().filter(|l| !l.is_expired(now)) {
+            if active.session_id == session_id && lease_id.is_some_and(|id| !id.is_empty() && id == active.lease_id) {
+                return Ok(());
+            }
+            if lease_id.is_none_or(str::is_empty) && self.auto_acquire && active.auto_acquired && active.session_id == session_id {
+                if sh.mode == HumanMode::Ask {
+                    return Err(McpError::NoActiveLease);
+                }
+                return Ok(());
+            }
+            return Err(McpError::LeaseConflict {
+                holder: active.owner.clone(),
+                remaining_secs: active.expires_at.saturating_duration_since(now).as_secs(),
+            });
+        }
+        if self.auto_acquire && sh.mode != HumanMode::Ask {
+            return Ok(());
+        }
+        Err(McpError::NoActiveLease)
+    }
+
     /// Verify that a mutating operation is permitted under the active lease (or
     /// auto-acquire if single-agent auto-lease mode is enabled).
-    pub fn verify_for_mutation(&self, lease_id: Option<&str>) -> Result<String, McpError> {
+    pub fn verify_for_mutation(&self, session_id: &str, lease_id: Option<&str>) -> Result<String, McpError> {
         let now = Instant::now();
         // Keep the same lock order as acquire_turn (shared -> inner) so Hold
         // is enforced uniformly for both explicit and auto-acquired leases.
@@ -803,20 +946,19 @@ impl LeaseManager {
             && let Some(mut expired) = guard.active.take()
         {
             expired.rollbacks.reverse();
-            for a in expired.rollbacks {
-                push_rollback_dedup(&mut guard.pending_rollbacks, a);
-            }
+            let older = std::mem::take(&mut guard.pending_rollbacks);
+            guard.pending_rollbacks = merge_rollbacks_oldest_first(older, expired.rollbacks);
         }
         self.sync_has_lease(&guard, now);
         if let Some(active) = guard.active.as_mut() {
-            if lease_id.is_some_and(|id| !id.is_empty() && id == active.lease_id) {
+            if active.session_id == session_id && lease_id.is_some_and(|id| !id.is_empty() && id == active.lease_id) {
                 active.last_used = now;
                 return Ok(active.lease_id.clone());
             }
             // In single-agent auto-lease mode, consecutive ID-less mutations reuse
             // the implicitly created auto-lease (never an explicit control_acquire
             // lease) while still respecting Ask/Hold restrictions.
-            if lease_id.is_none_or(str::is_empty) && self.auto_acquire && active.auto_acquired {
+            if lease_id.is_none_or(str::is_empty) && self.auto_acquire && active.auto_acquired && active.session_id == session_id {
                 if sh.mode == HumanMode::Ask {
                     return Err(McpError::NoActiveLease);
                 }
@@ -842,6 +984,7 @@ impl LeaseManager {
             let lease_id = Uuid::new_v4().to_string();
             guard.active = Some(ActiveLease {
                 lease_id: lease_id.clone(),
+                session_id: session_id.to_owned(),
                 owner: "auto-lease".to_owned(),
                 purpose: String::new(),
                 ttl,
@@ -859,9 +1002,13 @@ impl LeaseManager {
 
     /// The holder presented its lease on a call that needs none (a read):
     /// it is still at work, so its lease is not idle.
-    pub fn touch(&self, lease_id: &str) {
+    pub fn touch(&self, session_id: &str, lease_id: &str) {
         let mut guard = self.inner.lock();
-        if let Some(active) = guard.active.as_mut().filter(|l| !lease_id.is_empty() && l.lease_id == lease_id) {
+        if let Some(active) = guard
+            .active
+            .as_mut()
+            .filter(|l| !lease_id.is_empty() && l.session_id == session_id && l.lease_id == lease_id)
+        {
             active.last_used = Instant::now();
         }
     }
@@ -897,29 +1044,47 @@ mod tests {
     #[test]
     fn mcp_lease_lifecycle_and_rollback_deduplication() {
         let mgr = LeaseManager::new(false);
-        assert!(mgr.verify_for_mutation(None).is_err());
+        assert!(mgr.verify_for_mutation("default", None).is_err());
 
-        let (snap, expired) = mgr.acquire("agent-alpha", "", 120, None).expect("acquire lease");
+        let (snap, expired) = mgr.acquire("default", "agent-alpha", "", 120, None).expect("acquire lease");
         assert!(expired.is_empty());
         assert_eq!(snap.owner, "agent-alpha");
 
         // Another owner cannot steal an active lease.
-        let conflict = mgr.acquire("agent-beta", "", 60, None);
+        let conflict = mgr.acquire("default", "agent-beta", "", 60, None);
         assert!(matches!(conflict, Err(McpError::LeaseConflict { .. })));
 
         // Omitting lease_id cannot hijack or release an active lease.
-        assert!(matches!(mgr.verify_for_mutation(None), Err(McpError::LeaseConflict { .. })));
-        assert!(matches!(mgr.verify_for_mutation(Some("")), Err(McpError::LeaseConflict { .. })));
-        assert!(matches!(mgr.release(None), Err(McpError::LeaseConflict { .. })));
+        assert!(matches!(
+            mgr.verify_for_mutation("default", None),
+            Err(McpError::LeaseConflict { .. })
+        ));
+        assert!(matches!(
+            mgr.verify_for_mutation("default", Some("")),
+            Err(McpError::LeaseConflict { .. })
+        ));
+        assert!(matches!(mgr.release("default", None), Err(McpError::LeaseConflict { .. })));
+
+        // A different session presenting the same lease_id cannot hijack or release it.
+        assert!(matches!(
+            mgr.verify_for_mutation("other-session", Some(&snap.lease_id)),
+            Err(McpError::LeaseConflict { .. })
+        ));
+        assert!(matches!(
+            mgr.release("other-session", Some(&snap.lease_id)),
+            Err(McpError::LeaseConflict { .. })
+        ));
 
         // The same owner name without the lease_id cannot take a lease in use.
         assert!(matches!(
-            mgr.acquire("agent-alpha", "", 300, None),
+            mgr.acquire("default", "agent-alpha", "", 300, None),
             Err(McpError::LeaseConflict { .. })
         ));
 
         // The holder renews with its lease_id.
-        let (renewed, _) = mgr.acquire("agent-alpha", "", 300, Some(&snap.lease_id)).expect("renew lease");
+        let (renewed, _) = mgr
+            .acquire("default", "agent-alpha", "", 300, Some(&snap.lease_id))
+            .expect("renew lease");
         assert_eq!(renewed.lease_id, snap.lease_id);
         assert_eq!(renewed.ttl_seconds, 300);
 
@@ -948,7 +1113,7 @@ mod tests {
             }
         ));
 
-        let (released, rollbacks) = mgr.release(Some(&snap.lease_id)).expect("release lease");
+        let (released, rollbacks) = mgr.release("default", Some(&snap.lease_id)).expect("release lease");
         assert!(released.is_some());
         assert_eq!(rollbacks.len(), 2);
         // LIFO order: camera restored first, then setting.
@@ -987,20 +1152,20 @@ mod tests {
     #[test]
     fn agents_queue_and_take_turns_in_order() {
         let mgr = manager(HumanMode::Auto);
-        let alpha = granted(mgr.acquire_turn("alpha", "rebuild coop 4", 600, None, true));
+        let alpha = granted(mgr.acquire_turn("default", "alpha", "rebuild coop 4", 600, None, true));
         assert_eq!(alpha.purpose, "rebuild coop 4");
-        let w = waiting(mgr.acquire_turn("beta", "upload table", 300, None, true));
+        let w = waiting(mgr.acquire_turn("default", "beta", "upload table", 300, None, true));
         assert_eq!((w.reason.as_str(), w.position, w.holder.as_deref()), ("busy", 1, Some("alpha")));
         assert_eq!(w.holder_purpose.as_deref(), Some("rebuild coop 4"));
-        let w = waiting(mgr.acquire_turn("gamma", "", 300, None, true));
+        let w = waiting(mgr.acquire_turn("default", "gamma", "", 300, None, true));
         assert_eq!(w.position, 2);
-        mgr.release(Some(&alpha.lease_id)).expect("release");
+        mgr.release("default", Some(&alpha.lease_id)).expect("release");
         // gamma may not jump the queue, even without waiting
         assert!(matches!(
-            mgr.acquire_turn("gamma", "", 300, None, false),
+            mgr.acquire_turn("default", "gamma", "", 300, None, false),
             Err(McpError::LeaseConflict { ref holder, .. }) if holder == "beta"
         ));
-        let beta = granted(mgr.acquire_turn("beta", "upload table", 300, None, true));
+        let beta = granted(mgr.acquire_turn("default", "beta", "upload table", 300, None, true));
         assert_eq!(beta.owner, "beta");
         let view = mgr.view();
         assert_eq!(view.active.map(|a| a.owner).as_deref(), Some("beta"));
@@ -1010,31 +1175,34 @@ mod tests {
     #[test]
     fn ask_mode_waits_for_allow() {
         let mgr = manager(HumanMode::Ask);
-        let w = waiting(mgr.acquire_turn("alpha", "film the coop", 300, None, false));
+        let w = waiting(mgr.acquire_turn("default", "alpha", "film the coop", 300, None, false));
         assert_eq!(w.reason, "awaiting_approval");
         let view = mgr.view();
         assert_eq!(view.asking.as_ref().map(|a| a.purpose.as_str()), Some("film the coop"));
         assert!(view.asking_auto_in_secs.is_some_and(|s| s <= ASK_TIMEOUT.as_secs()));
         mgr.human_allow("alpha");
-        assert_eq!(granted(mgr.acquire_turn("alpha", "film the coop", 300, None, false)).owner, "alpha");
+        assert_eq!(
+            granted(mgr.acquire_turn("default", "alpha", "film the coop", 300, None, false)).owner,
+            "alpha"
+        );
         assert!(mgr.view().asking.is_none());
     }
 
     #[test]
     fn not_now_sends_the_agent_back() {
         let mgr = manager(HumanMode::Ask);
-        waiting(mgr.acquire_turn("alpha", "", 300, None, true));
+        waiting(mgr.acquire_turn("default", "alpha", "", 300, None, true));
         mgr.human_not_now("alpha");
-        assert_eq!(waiting(mgr.acquire_turn("alpha", "", 300, None, true)).reason, "not_now");
+        assert_eq!(waiting(mgr.acquire_turn("default", "alpha", "", 300, None, true)).reason, "not_now");
         // Allow lifts it
         mgr.human_allow("alpha");
-        granted(mgr.acquire_turn("alpha", "", 300, None, true));
+        granted(mgr.acquire_turn("default", "alpha", "", 300, None, true));
     }
 
     #[test]
     fn hold_and_take_back_keep_agents_out() {
         let mgr = manager(HumanMode::Auto);
-        let alpha = granted(mgr.acquire_turn("alpha", "", 300, None, true));
+        let alpha = granted(mgr.acquire_turn("default", "alpha", "", 300, None, true));
         assert!(mgr.record_rollback_for(
             &alpha.lease_id,
             RollbackAction::RestoreSetting {
@@ -1045,45 +1213,79 @@ mod tests {
         let rollbacks = mgr.human_take_back();
         assert_eq!(rollbacks.len(), 1, "the camera is restored when the person takes the viewer back");
         assert_eq!(mgr.view().mode, HumanMode::Hold);
-        assert!(mgr.verify_for_mutation(Some(&alpha.lease_id)).is_err(), "the old lease is gone");
-        assert_eq!(waiting(mgr.acquire_turn("alpha", "", 300, None, true)).reason, "held_by_human");
+        assert!(
+            mgr.verify_for_mutation("default", Some(&alpha.lease_id)).is_err(),
+            "the old lease is gone"
+        );
+        assert_eq!(
+            waiting(mgr.acquire_turn("default", "alpha", "", 300, None, true)).reason,
+            "held_by_human"
+        );
         mgr.set_mode(HumanMode::Auto);
-        granted(mgr.acquire_turn("alpha", "", 300, None, true));
+        granted(mgr.acquire_turn("default", "alpha", "", 300, None, true));
+    }
+
+    #[test]
+    fn hold_blocks_lease_renewal_fast_path() {
+        let mgr = manager(HumanMode::Auto);
+        let alpha = granted(mgr.acquire_turn("sess-a", "alpha", "", 300, None, false));
+        mgr.set_mode(HumanMode::Hold);
+        assert!(matches!(
+            mgr.acquire_turn("sess-a", "alpha", "", 300, Some(&alpha.lease_id), false),
+            Err(McpError::LeaseConflict { .. })
+        ));
+        assert_eq!(
+            waiting(mgr.acquire_turn("sess-a", "alpha", "", 300, Some(&alpha.lease_id), true)).reason,
+            "held_by_human"
+        );
     }
 
     #[test]
     fn same_owner_name_cannot_hijack_a_lease_in_use() {
         let mgr = manager(HumanMode::Auto);
-        let first = granted(mgr.acquire_turn("mcp-agent", "", 300, None, false));
+        let first = granted(mgr.acquire_turn("default", "mcp-agent", "", 300, None, false));
         // a second agent using the default owner name gets no lease
         assert!(matches!(
-            mgr.acquire_turn("mcp-agent", "", 300, None, false),
+            mgr.acquire_turn("default", "mcp-agent", "", 300, None, false),
             Err(McpError::LeaseConflict { .. })
         ));
-        let w = waiting(mgr.acquire_turn("mcp-agent", "", 300, None, true));
+        let w = waiting(mgr.acquire_turn("default", "mcp-agent", "", 300, None, true));
         assert_eq!(w.reason, "busy");
         // the holder renews with its id
-        let renewed = granted(mgr.acquire_turn("mcp-agent", "", 300, Some(&first.lease_id), false));
+        let renewed = granted(mgr.acquire_turn("default", "mcp-agent", "", 300, Some(&first.lease_id), false));
         assert_eq!(renewed.lease_id, first.lease_id);
     }
 
     #[test]
-    fn an_idle_lease_resumes_by_owner_under_a_new_id() {
+    fn an_idle_lease_resumes_only_for_same_session_and_empty_lease_id() {
         let mgr = manager(HumanMode::Auto);
-        let first = granted(mgr.acquire_turn("builder", "", 600, None, false));
+        let first = granted(mgr.acquire_turn("sess-1", "builder", "", 600, None, false));
         assert!(mgr.record_rollback_for(&first.lease_id, RollbackAction::ResetPoser));
         // pretend it sat idle
         mgr.inner.lock().active.as_mut().expect("active").last_used = Instant::now() - Duration::from_secs(IDLE_RESUME_SECONDS + 1);
-        let resumed = granted(mgr.acquire_turn("builder", "", 600, None, false));
+        // Different session cannot steal an idle lease by owner name.
+        assert!(matches!(
+            mgr.acquire_turn("sess-2", "builder", "", 600, None, false),
+            Err(McpError::LeaseConflict { .. })
+        ));
+        // Presenting a wrong lease_id does not trigger idle resume.
+        assert!(matches!(
+            mgr.acquire_turn("sess-1", "builder", "", 600, Some("wrong-id"), false),
+            Err(McpError::LeaseConflict { .. })
+        ));
+        let resumed = granted(mgr.acquire_turn("sess-1", "builder", "", 600, None, false));
         assert_ne!(resumed.lease_id, first.lease_id, "a resumed lease gets a new id");
         assert_eq!(resumed.rollback_count, 1, "its rollbacks are kept");
-        assert!(mgr.verify_for_mutation(Some(&first.lease_id)).is_err(), "the lost id stops working");
-        assert!(mgr.verify_for_mutation(Some(&resumed.lease_id)).is_ok());
+        assert!(
+            mgr.verify_for_mutation("sess-1", Some(&first.lease_id)).is_err(),
+            "the lost id stops working"
+        );
+        assert!(mgr.verify_for_mutation("sess-1", Some(&resumed.lease_id)).is_ok());
         // touching keeps a lease from being idle
         mgr.inner.lock().active.as_mut().expect("active").last_used = Instant::now() - Duration::from_secs(IDLE_RESUME_SECONDS + 1);
-        mgr.touch(&resumed.lease_id);
+        mgr.touch("sess-1", &resumed.lease_id);
         assert!(matches!(
-            mgr.acquire_turn("builder", "", 600, None, false),
+            mgr.acquire_turn("sess-1", "builder", "", 600, None, false),
             Err(McpError::LeaseConflict { .. })
         ));
     }
@@ -1094,21 +1296,21 @@ mod tests {
         mgr.set_ask_deny_on_timeout(true);
         assert!(mgr.ask_deny_on_timeout());
 
-        let w = waiting(mgr.acquire_turn("alpha", "test", 300, None, true));
+        let w = waiting(mgr.acquire_turn("default", "alpha", "test", 300, None, true));
         assert_eq!(w.reason, "awaiting_approval");
 
         // Simulate Ask prompt timing out without human response.
         mgr.shared.lock().asking = Some(("alpha".to_owned(), Instant::now() - ASK_TIMEOUT - Duration::from_secs(1)));
 
-        let err = mgr.acquire_turn("alpha", "test", 300, None, false);
+        let err = mgr.acquire_turn("default", "alpha", "test", 300, None, false);
         assert!(matches!(err, Err(McpError::PermissionDenied(_))));
 
         // Waiting mode returns approval_timed_out after a fresh timeout.
         mgr.shared.lock().not_now.clear();
-        let _ = waiting(mgr.acquire_turn("beta", "test", 300, None, true));
+        let _ = waiting(mgr.acquire_turn("default", "beta", "test", 300, None, true));
         mgr.shared.lock().asking = Some(("beta".to_owned(), Instant::now() - ASK_TIMEOUT - Duration::from_secs(1)));
         assert_eq!(
-            waiting(mgr.acquire_turn("beta", "test", 300, None, true)).reason,
+            waiting(mgr.acquire_turn("default", "beta", "test", 300, None, true)).reason,
             "approval_timed_out"
         );
     }
@@ -1117,29 +1319,38 @@ mod tests {
     fn auto_acquire_respects_hold_and_ask_modes() {
         let mgr = LeaseManager::new(true);
         mgr.set_mode(HumanMode::Hold);
-        assert!(matches!(mgr.verify_for_mutation(None), Err(McpError::LeaseConflict { .. })));
+        assert!(matches!(
+            mgr.verify_for_mutation("default", None),
+            Err(McpError::LeaseConflict { .. })
+        ));
 
         mgr.set_mode(HumanMode::Ask);
-        assert!(matches!(mgr.verify_for_mutation(None), Err(McpError::NoActiveLease)));
+        assert!(matches!(mgr.verify_for_mutation("default", None), Err(McpError::NoActiveLease)));
 
         mgr.set_mode(HumanMode::Auto);
-        let first = mgr.verify_for_mutation(None).expect("first auto-lease mutation");
+        let first = mgr.verify_for_mutation("default", None).expect("first auto-lease mutation");
         let second = mgr
-            .verify_for_mutation(None)
+            .verify_for_mutation("default", None)
             .expect("consecutive auto-lease mutation must reuse the auto lease");
         assert_eq!(first, second);
 
         // Hold must block mutations even when a caller presents an existing lease_id.
         mgr.set_mode(HumanMode::Hold);
-        assert!(matches!(mgr.verify_for_mutation(Some(&first)), Err(McpError::LeaseConflict { .. })));
+        assert!(matches!(
+            mgr.verify_for_mutation("default", Some(&first)),
+            Err(McpError::LeaseConflict { .. })
+        ));
 
         // Explicit control_acquire leases must NOT be hijacked by ID-less auto-lease calls.
-        mgr.release(Some(&first)).expect("release auto lease");
+        mgr.release("default", Some(&first)).expect("release auto lease");
         mgr.set_mode(HumanMode::Auto);
-        let explicit = granted(mgr.acquire_turn("explicit-owner", "work", 60, None, false));
-        assert!(matches!(mgr.verify_for_mutation(None), Err(McpError::LeaseConflict { .. })));
+        let explicit = granted(mgr.acquire_turn("default", "explicit-owner", "work", 60, None, false));
+        assert!(matches!(
+            mgr.verify_for_mutation("default", None),
+            Err(McpError::LeaseConflict { .. })
+        ));
         assert_eq!(
-            mgr.verify_for_mutation(Some(&explicit.lease_id)).expect("explicit id ok"),
+            mgr.verify_for_mutation("default", Some(&explicit.lease_id)).expect("explicit id ok"),
             explicit.lease_id
         );
     }
@@ -1147,9 +1358,9 @@ mod tests {
     #[test]
     fn rollback_for_old_lease_does_not_attach_to_new_lease() {
         let mgr = manager(HumanMode::Auto);
-        let old = granted(mgr.acquire_turn("old-agent", "", 60, None, false));
-        mgr.release(Some(&old.lease_id)).expect("release old");
-        let new = granted(mgr.acquire_turn("new-agent", "", 60, None, false));
+        let old = granted(mgr.acquire_turn("default", "old-agent", "", 60, None, false));
+        mgr.release("default", Some(&old.lease_id)).expect("release old");
+        let new = granted(mgr.acquire_turn("default", "new-agent", "", 60, None, false));
         let attached = mgr.record_rollback_for(
             &old.lease_id,
             RollbackAction::RestoreSetting {
@@ -1163,34 +1374,65 @@ mod tests {
         assert_eq!(pending.len(), 1);
         mgr.requeue_pending_rollbacks(pending);
         assert_eq!(mgr.take_pending_rollbacks().len(), 1);
-        mgr.release(Some(&new.lease_id)).expect("release new");
+        mgr.release("default", Some(&new.lease_id)).expect("release new");
+    }
+
+    #[test]
+    fn merge_rollbacks_oldest_first_preserves_original_pre_lease_value() {
+        let older = vec![RollbackAction::RestoreSetting {
+            key: "camera.fov".into(),
+            value: json!(1.0),
+        }];
+        let newer = vec![
+            RollbackAction::RestoreSetting {
+                key: "camera.fov".into(),
+                value: json!(1.5),
+            },
+            RollbackAction::ResetPoser,
+        ];
+        let merged = merge_rollbacks_oldest_first(older, newer);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged[0],
+            RollbackAction::RestoreSetting {
+                key: "camera.fov".into(),
+                value: json!(1.0),
+            }
+        );
+        assert_eq!(merged[1], RollbackAction::ResetPoser);
     }
 
     #[test]
     fn not_now_waiter_does_not_block_next_eligible_agent() {
         let mgr = manager(HumanMode::Ask);
         assert_eq!(
-            waiting(mgr.acquire_turn("alpha", "work a", 300, None, true)).reason,
+            waiting(mgr.acquire_turn("default", "alpha", "work a", 300, None, true)).reason,
             "awaiting_approval"
         );
         mgr.human_not_now("alpha");
         // Beta joins while Alpha is still at the head of the queue in cooldown.
         assert_eq!(
-            waiting(mgr.acquire_turn("beta", "work b", 300, None, true)).reason,
+            waiting(mgr.acquire_turn("default", "beta", "work b", 300, None, true)).reason,
             "awaiting_approval"
         );
         // Alpha's cooldown is preserved.
-        assert_eq!(waiting(mgr.acquire_turn("alpha", "work a", 300, None, true)).reason, "not_now");
+        assert_eq!(
+            waiting(mgr.acquire_turn("default", "alpha", "work a", 300, None, true)).reason,
+            "not_now"
+        );
         // Allowing Beta grants Beta the lease.
         mgr.human_allow("beta");
-        assert_eq!(granted(mgr.acquire_turn("beta", "work b", 300, None, true)).owner, "beta");
+        assert_eq!(
+            granted(mgr.acquire_turn("default", "beta", "work b", 300, None, true)).owner,
+            "beta"
+        );
     }
 
     #[test]
     fn human_take_back_clears_pending_asking_and_approved_state() {
         let mgr = manager(HumanMode::Ask);
         assert_eq!(
-            waiting(mgr.acquire_turn("alpha", "pending", 300, None, true)).reason,
+            waiting(mgr.acquire_turn("default", "alpha", "pending", 300, None, true)).reason,
             "awaiting_approval"
         );
         mgr.human_allow("alpha");
@@ -1200,7 +1442,7 @@ mod tests {
         // Switching back to Ask must require fresh approval rather than reusing stale approval.
         mgr.set_mode(HumanMode::Ask);
         assert_eq!(
-            waiting(mgr.acquire_turn("alpha", "pending", 300, None, true)).reason,
+            waiting(mgr.acquire_turn("default", "alpha", "pending", 300, None, true)).reason,
             "awaiting_approval"
         );
     }
@@ -1210,20 +1452,23 @@ mod tests {
         let mgr = manager(HumanMode::Ask);
         // Alpha waits in queue while Hold/Ask is active.
         assert_eq!(
-            waiting(mgr.acquire_turn("alpha", "work", 300, None, true)).reason,
+            waiting(mgr.acquire_turn("default", "alpha", "work", 300, None, true)).reason,
             "awaiting_approval"
         );
         mgr.human_allow("alpha");
-        let first = granted(mgr.acquire_turn("alpha", "work", 300, None, true));
+        let first = granted(mgr.acquire_turn("default", "alpha", "work", 300, None, true));
         assert_eq!(first.owner, "alpha");
         // Put alpha back in queue via Hold, then resume in Ask while idle/approved.
-        mgr.release(Some(&first.lease_id)).expect("release");
+        mgr.release("default", Some(&first.lease_id)).expect("release");
         mgr.set_mode(HumanMode::Hold);
-        assert_eq!(waiting(mgr.acquire_turn("alpha", "work", 300, None, true)).reason, "held_by_human");
+        assert_eq!(
+            waiting(mgr.acquire_turn("default", "alpha", "work", 300, None, true)).reason,
+            "held_by_human"
+        );
         assert_eq!(mgr.view().queue.len(), 1);
         // Switch back to Auto so alpha is granted immediately via the idle-resume/auto path.
         mgr.set_mode(HumanMode::Auto);
-        let resumed = granted(mgr.acquire_turn("alpha", "work", 300, None, true));
+        let resumed = granted(mgr.acquire_turn("default", "alpha", "work", 300, None, true));
         assert_eq!(resumed.owner, "alpha");
         assert!(
             mgr.view().queue.is_empty(),

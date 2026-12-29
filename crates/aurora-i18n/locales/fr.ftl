@@ -17808,6 +17808,7 @@ agent-control-reason-prim-delete = Supprimer des prims dans le monde
 agent-control-reason-viewer-login = Lancer la connexion du viewer
 agent-control-reason-viewer-shutdown = Fermer Aurora Viewer
 agent-control-reason-object-delete = Supprimer un objet dans le monde
+agent-control-reason-social-offer-accept = Accepter une offre sociale (téléportation, ami ou groupe)
 agent-control-working = { $agent } utilise le viewer
 agent-control-left = Reste : { $minutes } min
 mcp-teleport-offer-default = Rejoignez-moi ici !

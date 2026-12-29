@@ -10,11 +10,29 @@
 use std::path::PathBuf;
 use uuid::Uuid;
 
+fn private_temp_subdir(prefix: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` is always safe to call and has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("{prefix}-{uid}"))
+    }
+    #[cfg(windows)]
+    {
+        let suffix = crate::audit::windows_perms::user_sid().unwrap_or_else(|_| "user".to_owned());
+        std::env::temp_dir().join(format!("{prefix}-{suffix}"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::env::temp_dir().join(prefix)
+    }
+}
+
 /// The file holding the server's token for `port`.
 ///
 /// `$XDG_RUNTIME_DIR` (per-user, 0700) when set; otherwise
-/// `%LOCALAPPDATA%\Aurora` on Windows or `~/.cache/aurora` elsewhere; the
-/// system temp dir as a last resort.
+/// `%LOCALAPPDATA%\Aurora` on Windows or `~/.cache/aurora` elsewhere; a
+/// UID/SID-scoped owner-only directory inside the system temp dir as a last resort.
 pub fn token_file_path(port: u16) -> PathBuf {
     let name = format!("aurora-mcp-{port}.token");
     if let Some(dir) = std::env::var_os("AURORA_MCP_TOKEN_DIR").filter(|d| !d.is_empty()) {
@@ -31,7 +49,7 @@ pub fn token_file_path(port: u16) -> PathBuf {
     if let Some(home) = std::env::var_os("HOME").filter(|d| !d.is_empty()) {
         return PathBuf::from(home).join(".cache").join("aurora").join(name);
     }
-    std::env::temp_dir().join(name)
+    private_temp_subdir("aurora-mcp-auth").join(name)
 }
 
 /// `AURORA_MCP_NO_AUTH=1`: the server takes requests without a token.
@@ -86,37 +104,100 @@ pub fn server_token(port: u16) -> Result<(Option<String>, Option<PathBuf>), Stri
 /// the running viewer wrote for `port`. Read on every request, so a viewer
 /// restart (with a new token) is picked up.
 pub fn client_token(port: u16) -> Option<String> {
-    env_token().or_else(|| {
-        std::fs::read_to_string(token_file_path(port))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    })
+    env_token().or_else(|| read_private_token(&token_file_path(port)).ok())
+}
+
+const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+
+fn read_private_token(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || crate::audit::is_reparse_point_meta(&lmeta) || !lmeta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to read token from non-regular file or symlink",
+        ));
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?
+    };
+    #[cfg(windows)]
+    let file = crate::audit::windows_perms::open_readonly_no_reparse(path)?;
+    #[cfg(not(any(unix, windows)))]
+    let file = std::fs::File::open(path)?;
+
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "token path is not a regular file",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_TOKEN_FILE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "token file exceeds 4096-byte limit",
+        ));
+    }
+    let text = String::from_utf8(buf).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "token is not UTF-8"))?;
+    let trimmed = text.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "token file is empty"));
+    }
+    Ok(trimmed)
+}
+
+fn is_private_owned_dir(dir: &std::path::Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("aurora") || n.starts_with("aurora-mcp-auth"))
 }
 
 fn write_private(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // only tighten a directory we own and made for this (not $XDG_RUNTIME_DIR / tmp)
-            if dir.ends_with("aurora") {
+        if is_private_owned_dir(dir) {
+            crate::audit::create_user_only_dir(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let meta = std::fs::symlink_metadata(dir)?;
+                // SAFETY: `geteuid` is always safe to call and has no preconditions.
+                if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "token directory is not owned by current user",
+                    ));
+                }
                 let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
             }
+        } else {
+            std::fs::create_dir_all(dir)?;
         }
     }
     // never follow a file someone else planted: remove, then create fresh
     let _ = std::fs::remove_file(path);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
     use std::io::Write;
-    let mut f = opts.open(path)?;
+    #[cfg(windows)]
+    let mut f = crate::audit::windows_perms::create_user_only_new_file(path)?;
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?
+    };
+    #[cfg(not(any(unix, windows)))]
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     f.write_all(contents.as_bytes())?;
     f.flush()
 }

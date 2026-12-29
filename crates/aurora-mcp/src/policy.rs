@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const APPROVAL_TTL: Duration = Duration::from_secs(120);
+const MAX_PENDING_APPROVALS: usize = 64;
+const MAX_DECIDED_APPROVALS: usize = 256;
 
 /// Operating policy mode for MCP tool execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -126,6 +128,13 @@ impl McpPolicy {
     }
 
     fn try_load_file(path: &std::path::Path) -> Result<Self, String> {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| format!("cannot stat policy file: {e}"))?;
+        if meta.file_type().is_symlink() || crate::audit::is_reparse_point_meta(&meta) {
+            return Err("refusing to load policy from a symlink or reparse point".into());
+        }
+        if !meta.file_type().is_file() {
+            return Err("policy path is not a regular file".into());
+        }
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read policy file: {e}"))?;
         let map = if path
             .extension()
@@ -136,13 +145,8 @@ impl McpPolicy {
         } else {
             parse_simple_toml_strict(&text)?
         };
-        if let Some(m) = get_str(&map, "mode").or_else(|| get_str(&map, "policy"))
-            && PolicyMode::parse(&m).is_none()
-        {
-            return Err(format!("unrecognized policy mode '{m}'"));
-        }
         let mut policy = Self::default();
-        policy.apply_map(&map);
+        policy.apply_map(&map)?;
         policy.policy_path = Some(path.to_path_buf());
         Ok(policy)
     }
@@ -174,50 +178,69 @@ impl McpPolicy {
         policy
     }
 
-    fn apply_map(&mut self, map: &HashMap<String, Value>) {
-        if let Some(m) = get_str(map, "mode").or_else(|| get_str(map, "policy"))
-            && let Some(parsed) = PolicyMode::parse(&m)
-        {
+    fn apply_map(&mut self, map: &HashMap<String, Value>) -> Result<(), String> {
+        if let Some(raw) = map.get("mode").or_else(|| map.get("policy")) {
+            let m = raw
+                .as_str()
+                .map(str::trim)
+                .ok_or_else(|| "policy 'mode' must be a string".to_owned())?;
+            let parsed = PolicyMode::parse(m).ok_or_else(|| format!("unrecognized policy mode '{m}'"))?;
             self.mode = parsed;
         }
-        if let Some(v) = get_i32(map, "max_pay_lindens") {
+        if let Some(v) = get_i32_strict(map, "max_pay_lindens")? {
             self.max_pay_lindens = v.max(0);
         }
-        if let Some(v) = get_i32(map, "session_pay_limit") {
+        if let Some(v) = get_i32_strict(map, "session_pay_limit")? {
             self.session_pay_limit = v.max(0);
         }
-        if let Some(v) = get_i32(map, "upload_budget") {
+        if let Some(v) = get_i32_strict(map, "upload_budget")? {
             self.upload_budget = v.max(0);
         }
-        if let Some(v) = get_str_or_list_csv(map, "debit_allow") {
+        if let Some(v) = get_str_or_list_csv_strict(map, "debit_allow")? {
             self.debit_allow = v;
         }
-        if let Some(list) = get_str_list(map, "settings_allow") {
+        if let Some(list) = get_str_list_strict(map, "settings_allow")? {
             for item in list {
                 if !self.settings_allow.iter().any(|x| x.eq_ignore_ascii_case(&item)) {
                     self.settings_allow.push(item);
                 }
             }
         }
-        if let Some(v) = get_bool(map, "ask_deny_on_timeout") {
+        if let Some(v) = get_bool_strict(map, "ask_deny_on_timeout")? {
             self.ask_deny_on_timeout = v;
         }
-        if let Some(v) = get_bool(map, "destructive_hints") {
+        if let Some(v) = get_bool_strict(map, "destructive_hints")? {
             self.destructive_hints = v;
         }
-        if let Some(v) = get_i32(map, "supervised_pay_threshold") {
+        if let Some(v) = get_i32_strict(map, "supervised_pay_threshold")? {
             self.supervised_pay_threshold = v.max(0);
         }
-        if let Some(v) = get_i32(map, "supervised_upload_threshold") {
+        if let Some(v) = get_i32_strict(map, "supervised_upload_threshold")? {
             self.supervised_upload_threshold = v.max(0);
         }
+        Ok(())
     }
 
     fn apply_env(&mut self) {
         if let Ok(raw) = std::env::var("AURORA_MCP_POLICY")
-            && let Some(parsed) = PolicyMode::parse(&raw)
+            && !raw.trim().is_empty()
         {
-            self.mode = parsed;
+            match PolicyMode::parse(&raw) {
+                Some(parsed) => self.mode = parsed,
+                None => {
+                    let reason = format!("unrecognized AURORA_MCP_POLICY value '{}'; failing closed to Locked", raw.trim());
+                    log::error!("mcp policy: {reason}");
+                    self.mode = PolicyMode::Locked;
+                    self.max_pay_lindens = 0;
+                    self.session_pay_limit = 0;
+                    self.upload_budget = 0;
+                    self.ask_deny_on_timeout = true;
+                    self.supervised_pay_threshold = 0;
+                    self.supervised_upload_threshold = 0;
+                    self.load_error = Some(reason);
+                    return;
+                }
+            }
         }
         if let Some(v) = env_i32("AURORA_MCP_MAX_PAY_LINDENS") {
             self.max_pay_lindens = v.max(0);
@@ -262,28 +285,54 @@ impl McpPolicy {
     /// Returns a structured approval reason if `mode == Supervised` and
     /// `(tool, args)` crosses the supervised threshold; `None` in `Autonomous` or `Locked`.
     pub fn requires_supervised_approval(&self, tool: &str, args: &Value) -> Option<ApprovalReason> {
+        self.requires_supervised_approval_with_upload_cost(tool, args, None)
+    }
+
+    /// Variant of [`Self::requires_supervised_approval`] that applies
+    /// `supervised_upload_threshold` when the viewer's quoted upload cost is known.
+    pub fn requires_supervised_approval_with_upload_cost(
+        &self,
+        tool: &str,
+        args: &Value,
+        upload_cost: Option<i64>,
+    ) -> Option<ApprovalReason> {
         if self.mode != PolicyMode::Supervised {
             return None;
         }
         match tool {
             "economy_pay_avatar" => {
-                let raw = args.get("amount").or_else(|| args.get("amount_l$")).and_then(Value::as_i64);
+                let raw = args
+                    .get("amount")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| args.get("amount_l$").filter(|v| !v.is_null()))
+                    .and_then(Value::as_i64);
                 let amount = raw.filter(|&a| a > 0 && i32::try_from(a).is_ok())?;
                 (amount > i64::from(self.supervised_pay_threshold)).then_some(ApprovalReason::PayAvatar { amount })
             }
             "economy_pay_object" => {
-                let raw = args.get("amount").or_else(|| args.get("amount_l$")).and_then(Value::as_i64);
+                let raw = args
+                    .get("amount")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| args.get("amount_l$").filter(|v| !v.is_null()))
+                    .and_then(Value::as_i64);
                 let amount = raw.filter(|&a| a > 0 && i32::try_from(a).is_ok())?;
                 let local_id = args
                     .get("target_local_id")
-                    .or_else(|| args.get("local_id"))
+                    .filter(|v| !v.is_null())
+                    .or_else(|| args.get("local_id").filter(|v| !v.is_null()))
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
                 (amount > i64::from(self.supervised_pay_threshold)).then_some(ApprovalReason::PayObject { local_id, amount })
             }
             "asset_upload" => {
                 let action = args.get("action").and_then(Value::as_str).unwrap_or("").trim();
-                matches!(action.to_ascii_lowercase().as_str(), "upload" | "start").then_some(ApprovalReason::AssetUpload)
+                if !matches!(action.to_ascii_lowercase().as_str(), "upload" | "start") {
+                    return None;
+                }
+                match upload_cost {
+                    Some(cost) => (cost > i64::from(self.supervised_upload_threshold)).then_some(ApprovalReason::AssetUpload),
+                    None => Some(ApprovalReason::AssetUpload),
+                }
             }
             "ui_click" => {
                 let path = args.get("path").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
@@ -296,6 +345,9 @@ impl McpPolicy {
             "script_prompt_respond" => {
                 (args.get("grant").and_then(Value::as_bool) == Some(true)).then_some(ApprovalReason::ScriptPromptGrant)
             }
+            "social_offer_respond" => {
+                (args.get("accept").and_then(Value::as_bool).unwrap_or(true)).then_some(ApprovalReason::SocialOfferAccept)
+            }
             "parcel_eject" => Some(ApprovalReason::ParcelEject),
             "parcel_access_list_modify" => Some(ApprovalReason::ParcelAccessListModify),
             "parcel_set_properties" => Some(ApprovalReason::ParcelSetProperties),
@@ -307,8 +359,12 @@ impl McpPolicy {
             "viewer_login" => Some(ApprovalReason::ViewerLogin),
             "viewer_shutdown" => Some(ApprovalReason::ViewerShutdown),
             "object_take_or_derez" => {
-                let action = args.get("action").and_then(Value::as_str).unwrap_or("").trim();
-                matches!(action.to_ascii_lowercase().as_str(), "delete" | "derez").then_some(ApprovalReason::ObjectDelete)
+                let action = args.get("action").and_then(Value::as_str).unwrap_or("take").trim();
+                matches!(
+                    action.to_ascii_lowercase().as_str(),
+                    "delete" | "trash" | "return" | "take" | "derez"
+                )
+                .then_some(ApprovalReason::ObjectDelete)
             }
             _ => None,
         }
@@ -337,6 +393,7 @@ pub enum ApprovalReason {
     ViewerLogin,
     ViewerShutdown,
     ObjectDelete,
+    SocialOfferAccept,
 }
 
 impl ApprovalReason {
@@ -359,6 +416,7 @@ impl ApprovalReason {
             Self::ViewerLogin => "Initiate viewer login".to_owned(),
             Self::ViewerShutdown => "Shut down Aurora Viewer".to_owned(),
             Self::ObjectDelete => "Delete / derez in-world object".to_owned(),
+            Self::SocialOfferAccept => "Accept incoming social offer (lure, friend, or group invite)".to_owned(),
         }
     }
 }
@@ -384,6 +442,7 @@ pub enum ApprovalCheck {
     Approved,
     Pending(PendingApprovalView),
     Denied,
+    QueueFull,
 }
 
 #[derive(Debug, Clone)]
@@ -455,6 +514,10 @@ impl ApprovalQueue {
                 waiting_secs: now.duration_since(existing.created).as_secs(),
             });
         }
+        if st.pending.len() >= MAX_PENDING_APPROVALS {
+            self.sync_has_pending(&st);
+            return ApprovalCheck::QueueFull;
+        }
         let summary = reason.english_summary();
         let item = PendingItem {
             id: Uuid::new_v4().to_string(),
@@ -476,6 +539,24 @@ impl ApprovalQueue {
         ApprovalCheck::Pending(view)
     }
 
+    /// Clears all pending, approved, and denied entries (e.g. on human TakeBack / Hold / lease end).
+    pub fn clear(&self) {
+        let mut st = self.state.lock();
+        st.pending.clear();
+        st.approved.clear();
+        st.denied.clear();
+        self.sync_has_pending(&st);
+    }
+
+    fn trim_decided_map(map: &mut HashMap<(String, String, String), Instant>) {
+        while map.len() >= MAX_DECIDED_APPROVALS {
+            let Some(oldest) = map.iter().min_by_key(|(_, at)| *at).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+
     /// Oldest pending approval request for the viewer's control bar overlay.
     pub fn next_pending(&self) -> Option<PendingApprovalView> {
         let now = Instant::now();
@@ -495,11 +576,14 @@ impl ApprovalQueue {
     pub fn approve(&self, id: &str) -> bool {
         let now = Instant::now();
         let mut st = self.state.lock();
+        Self::prune(&mut st, now);
         let Some(pos) = st.pending.iter().position(|p| p.id == id) else {
+            self.sync_has_pending(&st);
             return false;
         };
         let item = st.pending.remove(pos);
         st.denied.remove(&item.key);
+        Self::trim_decided_map(&mut st.approved);
         st.approved.insert(item.key, now);
         self.sync_has_pending(&st);
         true
@@ -508,33 +592,61 @@ impl ApprovalQueue {
     pub fn deny(&self, id: &str) -> bool {
         let now = Instant::now();
         let mut st = self.state.lock();
+        Self::prune(&mut st, now);
         let Some(pos) = st.pending.iter().position(|p| p.id == id) else {
+            self.sync_has_pending(&st);
             return false;
         };
         let item = st.pending.remove(pos);
         st.approved.remove(&item.key);
+        Self::trim_decided_map(&mut st.denied);
         st.denied.insert(item.key, now);
         self.sync_has_pending(&st);
         true
     }
 }
 
+fn path_entry_present_or_unreadable(path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 fn discover_default_policy_file() -> Option<PathBuf> {
-    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+    let mut dirs = Vec::new();
+    if cfg!(windows) {
+        if let Some(dir) = std::env::var_os("APPDATA").filter(|s| !s.is_empty()) {
+            dirs.push(PathBuf::from(dir).join("Aurora"));
+        }
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+            dirs.push(PathBuf::from(dir).join("Aurora"));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()) {
+            dirs.push(PathBuf::from(home).join(".config").join("aurora"));
+        }
+    } else if let Some(config_dir) = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|s| !s.is_empty())
                 .map(|h| PathBuf::from(h).join(".config"))
-        })?;
-    let aurora_dir = config_dir.join("aurora");
-    let toml_path = aurora_dir.join("mcp-policy.toml");
-    if toml_path.exists() {
-        return Some(toml_path);
+        })
+    {
+        dirs.push(config_dir.join("aurora"));
     }
-    let json_path = aurora_dir.join("mcp-policy.json");
-    json_path.exists().then_some(json_path)
+    for aurora_dir in dirs {
+        let toml_path = aurora_dir.join("mcp-policy.toml");
+        if path_entry_present_or_unreadable(&toml_path) {
+            return Some(toml_path);
+        }
+        let json_path = aurora_dir.join("mcp-policy.json");
+        if path_entry_present_or_unreadable(&json_path) {
+            return Some(json_path);
+        }
+    }
+    None
 }
 
 fn parse_json_flat_strict(text: &str) -> Result<HashMap<String, Value>, String> {
@@ -637,6 +749,40 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
+fn split_toml_array_elements(inner: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_dq => escaped = true,
+            '"' if !in_sq => in_dq = !in_dq,
+            '\'' if !in_dq => in_sq = !in_sq,
+            '[' if !in_dq && !in_sq => depth += 1,
+            ']' if !in_dq && !in_sq => {
+                depth = depth.checked_sub(1)?;
+            }
+            ',' if !in_dq && !in_sq && depth == 0 => {
+                parts.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_dq || in_sq || depth != 0 || escaped {
+        return None;
+    }
+    parts.push(&inner[start..]);
+    Some(parts)
+}
+
 fn parse_toml_value(raw: &str) -> Option<Value> {
     if raw == "true" {
         return Some(Value::Bool(true));
@@ -654,49 +800,70 @@ fn parse_toml_value(raw: &str) -> Option<Value> {
         return Some(Value::String(inner.to_owned()));
     }
     if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let parts = split_toml_array_elements(inner)?;
         let mut arr = Vec::new();
-        for part in inner.split(',') {
+        for (idx, part) in parts.iter().enumerate() {
             let p = part.trim();
             if p.is_empty() {
-                continue;
+                if idx + 1 == parts.len() {
+                    continue;
+                }
+                return None;
             }
-            if let Some(v) = parse_toml_value(p) {
-                arr.push(v);
-            }
+            arr.push(parse_toml_value(p)?);
         }
         return Some(Value::Array(arr));
     }
     None
 }
 
-fn get_str(map: &HashMap<String, Value>, key: &str) -> Option<String> {
-    map.get(key).and_then(Value::as_str).map(|s| s.trim().to_owned())
+fn get_i32_strict(map: &HashMap<String, Value>, key: &str) -> Result<Option<i32>, String> {
+    let Some(val) = map.get(key) else {
+        return Ok(None);
+    };
+    let n = val
+        .as_i64()
+        .ok_or_else(|| format!("policy key '{key}' must be an integer"))?;
+    let v = i32::try_from(n).map_err(|_| format!("policy key '{key}' ({n}) is out of i32 range"))?;
+    Ok(Some(v))
 }
 
-fn get_i32(map: &HashMap<String, Value>, key: &str) -> Option<i32> {
-    map.get(key).and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok())
+fn get_bool_strict(map: &HashMap<String, Value>, key: &str) -> Result<Option<bool>, String> {
+    let Some(val) = map.get(key) else {
+        return Ok(None);
+    };
+    val.as_bool()
+        .map(Some)
+        .ok_or_else(|| format!("policy key '{key}' must be a boolean"))
 }
 
-fn get_bool(map: &HashMap<String, Value>, key: &str) -> Option<bool> {
-    map.get(key).and_then(Value::as_bool)
-}
-
-fn get_str_list(map: &HashMap<String, Value>, key: &str) -> Option<Vec<String>> {
-    match map.get(key)? {
-        Value::Array(arr) => Some(
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect(),
-        ),
-        Value::String(s) => Some(s.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()),
-        _ => None,
+fn get_str_list_strict(map: &HashMap<String, Value>, key: &str) -> Result<Option<Vec<String>>, String> {
+    let Some(val) = map.get(key) else {
+        return Ok(None);
+    };
+    match val {
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("policy key '{key}[{idx}]' must be a string"))?
+                    .trim();
+                if !s.is_empty() {
+                    out.push(s.to_owned());
+                }
+            }
+            Ok(Some(out))
+        }
+        Value::String(s) => Ok(Some(
+            s.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
+        )),
+        _ => Err(format!("policy key '{key}' must be a string or array of strings")),
     }
 }
 
-fn get_str_or_list_csv(map: &HashMap<String, Value>, key: &str) -> Option<String> {
-    get_str_list(map, key).map(|list| list.join(","))
+fn get_str_or_list_csv_strict(map: &HashMap<String, Value>, key: &str) -> Result<Option<String>, String> {
+    get_str_list_strict(map, key).map(|opt| opt.map(|list| list.join(",")))
 }
 
 fn env_i32(key: &str) -> Option<i32> {
@@ -749,7 +916,7 @@ settings_allow = ["camera.fov", "draw_distance"]
 "#;
         let map = parse_simple_toml(toml);
         let mut p = McpPolicy::default();
-        p.apply_map(&map);
+        p.apply_map(&map).expect("valid policy map");
 
         assert_eq!(p.mode, PolicyMode::Supervised);
         assert!(p.ask_deny_on_timeout);
@@ -880,5 +1047,78 @@ settings_allow = ["camera.fov", "draw_distance"]
         assert_eq!(p3.mode, PolicyMode::Locked);
         assert!(p3.load_error.is_some());
         let _ = std::fs::remove_file(&bad_toml);
+
+        // Wrong-typed JSON field and bad TOML array element both fail closed to Locked.
+        let wrong_type = std::env::temp_dir().join(format!("aurora-wrong-type-{}.json", Uuid::new_v4().simple()));
+        std::fs::write(&wrong_type, r#"{"mode":"autonomous","max_pay_lindens":"nope"}"#).expect("write wrong type");
+        let p4 = McpPolicy::load_explicit_file(wrong_type.clone());
+        assert_eq!(p4.mode, PolicyMode::Locked);
+        assert!(p4.load_error.is_some());
+        let _ = std::fs::remove_file(&wrong_type);
+
+        let bad_arr = std::env::temp_dir().join(format!("aurora-bad-arr-{}.toml", Uuid::new_v4().simple()));
+        std::fs::write(&bad_arr, "mode = \"autonomous\"\nsettings_allow = [\"a\", unquoted]\n").expect("write bad arr");
+        let p5 = McpPolicy::load_explicit_file(bad_arr.clone());
+        assert_eq!(p5.mode, PolicyMode::Locked);
+        assert!(p5.load_error.is_some());
+        let _ = std::fs::remove_file(&bad_arr);
+    }
+
+    #[test]
+    fn supervised_null_fallback_take_derez_social_offer_and_upload_threshold() {
+        let p = McpPolicy {
+            mode: PolicyMode::Supervised,
+            supervised_pay_threshold: 5,
+            supervised_upload_threshold: 10,
+            ..Default::default()
+        };
+        // Explicit null on primary key must fall back to alias key.
+        assert!(matches!(
+            p.requires_supervised_approval("economy_pay_avatar", &json!({ "amount": null, "amount_l$": 50 })),
+            Some(ApprovalReason::PayAvatar { amount: 50 })
+        ));
+        assert!(matches!(
+            p.requires_supervised_approval(
+                "economy_pay_object",
+                &json!({ "amount": null, "amount_l$": 20, "target_local_id": null, "local_id": 77 })
+            ),
+            Some(ApprovalReason::PayObject {
+                local_id: 77,
+                amount: 20
+            })
+        ));
+        // object_take_or_derez gates delete/trash/return/take/derez (including default "take").
+        for action in ["delete", "trash", "return", "take", "derez"] {
+            assert!(
+                p.requires_supervised_approval("object_take_or_derez", &json!({ "action": action }))
+                    .is_some(),
+                "action {action} must require approval"
+            );
+        }
+        assert!(p.requires_supervised_approval("object_take_or_derez", &json!({})).is_some());
+
+        // social_offer_respond gates accept: true (and omitted default), not accept: false.
+        assert_eq!(
+            p.requires_supervised_approval("social_offer_respond", &json!({ "notification_id": 1 })),
+            Some(ApprovalReason::SocialOfferAccept)
+        );
+        assert_eq!(
+            p.requires_supervised_approval("social_offer_respond", &json!({ "notification_id": 1, "accept": false })),
+            None
+        );
+
+        // supervised_upload_threshold gates uploads over threshold (or unknown cost).
+        assert!(
+            p.requires_supervised_approval_with_upload_cost("asset_upload", &json!({ "action": "upload" }), Some(10))
+                .is_none()
+        );
+        assert!(
+            p.requires_supervised_approval_with_upload_cost("asset_upload", &json!({ "action": "upload" }), Some(11))
+                .is_some()
+        );
+        assert!(
+            p.requires_supervised_approval_with_upload_cost("asset_upload", &json!({ "action": "upload" }), None)
+                .is_some()
+        );
     }
 }

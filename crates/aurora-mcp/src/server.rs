@@ -381,6 +381,7 @@ async fn handle_http_connection(
         let mut auth_header: Option<String> = None;
         let mut content_type: Option<String> = None;
         let mut header_session_id: Option<String> = None;
+        let mut invalid_session_header = false;
         let mut last_event_id: Option<u64> = None;
         let mut client_instance_id: Option<String> = None;
         let mut header_count = 0usize;
@@ -433,8 +434,12 @@ async fn handle_http_connection(
                     auth_header = Some(v.to_owned());
                 } else if k == "content-type" {
                     content_type = Some(v.to_ascii_lowercase());
-                } else if k == "mcp-session-id" && is_valid_session_id(v) {
-                    header_session_id = Some(v.to_owned());
+                } else if k == "mcp-session-id" {
+                    if is_valid_session_id(v) {
+                        header_session_id = Some(v.to_owned());
+                    } else {
+                        invalid_session_header = true;
+                    }
                 } else if k == "last-event-id" {
                     last_event_id = v.parse::<u64>().ok();
                 } else if k == "x-aurora-instance-id" && is_valid_session_id(v) {
@@ -498,6 +503,18 @@ async fn handle_http_connection(
                 "401 Unauthorized",
                 "application/json",
                 b"{\"error\":\"unauthorized\"}",
+                false,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        if invalid_session_header {
+            write_http_response(
+                reader.get_mut(),
+                "400 Bad Request",
+                "application/json",
+                b"{\"error\":\"malformed Mcp-Session-Id header\"}",
                 false,
             )
             .await?;
@@ -1734,5 +1751,17 @@ mod tests {
             assert!(n > 0);
             text2.push_str(&String::from_utf8_lossy(&buf[..n]));
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_session_id_header_returns_400() {
+        let (tx, _rx) = create_bridge_channels();
+        let handle = spawn_server(&tokio::runtime::Handle::current(), tx, Some(0)).expect("spawn server");
+        let addr = handle.bind_addr;
+        let token = handle.auth_token.clone();
+
+        let ping = serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })).unwrap();
+        let (head, body) = post_raw_with_headers(addr, token.as_deref(), Some("bad session!"), "application/json", &ping).await;
+        assert!(head.contains("400"), "expected 400 Bad Request, got {head}: {body}");
     }
 }
