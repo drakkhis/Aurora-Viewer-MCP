@@ -864,6 +864,9 @@ pub struct World {
     omnifilter_urls: Vec<String>,
     pub anti_spam: anti_spam::Registry,
     pub teleporting: bool,
+    /// True when the most recent `AgentMovementComplete` finished a teleport
+    /// (remote or local), captured before `World::apply` clears `teleporting`.
+    pub last_arrival_was_teleport: bool,
     /// Teleports ended by their arrival (LLViewerParcelMgr's teleport
     /// finished callback), counted for what follows them: the world map
     /// centres on the agent (LLFloaterWorldMap::onTeleportFinished). A
@@ -1460,6 +1463,7 @@ impl World {
             demo_outfit_region: false,
             avatar_lib,
             teleporting: false,
+            last_arrival_was_teleport: false,
             teleports_finished: 0,
             teleport_began: false,
             tp_show_progress: false,
@@ -4149,6 +4153,7 @@ impl World {
                 self.crossing = false;
                 self.arrived_by_crossing = crossed && self.agent.position.distance(position) < CROSSING_MAX_GAP;
                 self.arrived_by_local_teleport = std::mem::take(&mut self.local_teleport) && !self.arrived_by_crossing;
+                self.last_arrival_was_teleport = self.teleporting || self.arrived_by_local_teleport;
                 if !self.arrived_by_crossing {
                     self.agent.position = position;
                     self.agent.set_look_at(look_at);
@@ -4676,6 +4681,7 @@ impl World {
                 None
             }
             NetEvent::TeleportStarted { flags } => {
+                self.last_arrival_was_teleport = false;
                 self.tp_cancel.on_simulator_flags(flags);
                 if !self.teleporting {
                     self.cancel_friend_join_flight();
@@ -4695,6 +4701,7 @@ impl World {
                 None
             }
             NetEvent::TeleportFailed { reason, code, region } => {
+                self.last_arrival_was_teleport = false;
                 self.cancel_friend_join_flight();
                 self.cancel_friend_join();
                 self.tp_history.failed();

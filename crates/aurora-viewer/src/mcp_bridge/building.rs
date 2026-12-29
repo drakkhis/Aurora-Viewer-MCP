@@ -11,7 +11,7 @@ use aurora_net::build::{BuildCmd, TransformUpdate};
 use aurora_prim::extra::{
     FlexibleParams, LightParams, PARAMS_FLEXIBLE, PARAMS_LIGHT, PARAMS_SCULPT, pack_flexible, pack_light, pack_sculpt,
 };
-use aurora_prim::params::{LL_SCULPT_FLAG_INVERT, LL_SCULPT_FLAG_MIRROR, SculptParams};
+use aurora_prim::params::{LL_PCODE_PATH_FLEXIBLE, LL_PCODE_PATH_LINE, LL_SCULPT_FLAG_INVERT, LL_SCULPT_FLAG_MIRROR, SculptParams};
 
 pub(super) struct PendingDuplicate {
     region: RegionHandle,
@@ -1166,16 +1166,18 @@ impl App {
         })))
     }
 
-    /// Resolve an inventory item (or admitted asset UUID) before applying a texture or
-    /// material to a prim, enforcing attachment RLVa locks and `BuildTool::admit_item`.
-    /// Arbitrary unowned raw asset UUIDs are refused outside built-in defaults, demo, or god mode.
-    pub(super) fn resolve_and_admit_prim_asset(
+    /// Non-consuming preflight resolution for an inventory item (or admitted
+    /// asset UUID) before applying a texture, mesh, or glTF material to a prim.
+    /// Returns `(resolved_asset_uuid, optional_inventory_item_to_admit)` without
+    /// consuming any no-copy item so callers with multiple slots can validate
+    /// and deduplicate all inputs before admitting any item.
+    fn resolve_prim_asset_candidate(
         &mut self,
         idx: usize,
         id: Uuid,
         expected_asset_type: i32,
         kind_label: &str,
-    ) -> Result<Uuid, McpError> {
+    ) -> Result<(Uuid, Option<Uuid>), McpError> {
         if crate::build::contents_drop::attachment_locked(&self.world, idx) {
             return Err(McpError::PermissionDenied("RLVa locks this attachment".into()));
         }
@@ -1191,10 +1193,16 @@ impl App {
                         | MEDIA_TEXTURE
                 ));
         if is_builtin_default {
-            return Ok(id);
+            return Ok((id, None));
         }
         let target_id = crate::world::inventory::actions::original(&self.world.inventory, id).unwrap_or(id);
         if let Some(item) = self.world.inventory.items.get(&target_id).cloned() {
+            if self.mcp_bridge.is_inventory_item_reserved(&target_id) {
+                return Err(McpError::PermissionDenied(format!(
+                    "inventory item '{}' is reserved by an in-flight replacement",
+                    item.name
+                )));
+            }
             if item.asset_type != expected_asset_type {
                 return Err(McpError::InvalidParams(format!(
                     "inventory item '{}' is not a {kind_label} (asset_type {})",
@@ -1202,9 +1210,9 @@ impl App {
                 )));
             }
             self.build
-                .admit_item(&mut self.world, target_id, &[idx])
+                .check_admit_item(&self.world, target_id, &[idx])
                 .map_err(|m| McpError::PermissionDenied(m.to_owned()))?;
-            return Ok(item.asset_id);
+            return Ok((item.asset_id, Some(target_id)));
         }
         // Check if the caller passed a raw asset UUID belonging to an admitted item in inventory.
         let matching_items: Vec<Uuid> = self
@@ -1216,16 +1224,35 @@ impl App {
             .map(|it| it.id)
             .collect();
         for item_id in matching_items {
-            if self.build.admit_item(&mut self.world, item_id, &[idx]).is_ok() {
-                return Ok(id);
+            if !self.mcp_bridge.is_inventory_item_reserved(&item_id) && self.build.check_admit_item(&self.world, item_id, &[idx]).is_ok() {
+                return Ok((id, Some(item_id)));
             }
         }
         if self.demo || self.world.god_level >= crate::world::inventory::actions::GOD_MAINTENANCE {
-            return Ok(id);
+            return Ok((id, None));
         }
         Err(McpError::PermissionDenied(format!(
             "{kind_label} UUID '{id}' is not a built-in default or an admitted item in your inventory"
         )))
+    }
+
+    /// Resolve an inventory item (or admitted asset UUID) before applying a texture or
+    /// material to a prim, enforcing attachment RLVa locks and `BuildTool::admit_item`.
+    /// Arbitrary unowned raw asset UUIDs are refused outside built-in defaults, demo, or god mode.
+    pub(super) fn resolve_and_admit_prim_asset(
+        &mut self,
+        idx: usize,
+        id: Uuid,
+        expected_asset_type: i32,
+        kind_label: &str,
+    ) -> Result<Uuid, McpError> {
+        let (asset_uuid, to_admit) = self.resolve_prim_asset_candidate(idx, id, expected_asset_type, kind_label)?;
+        if let Some(item_id) = to_admit {
+            self.build
+                .admit_item(&mut self.world, item_id, &[idx])
+                .map_err(|m| McpError::PermissionDenied(m.to_owned()))?;
+        }
+        Ok(asset_uuid)
     }
 
     pub(super) fn handle_mcp_prim_set_gltf_material(
@@ -1254,10 +1281,8 @@ impl App {
             _ => (0..faces_here as u8).collect(),
         };
 
-        let resolved_asset = asset_id
-            .map(|mat| self.resolve_and_admit_prim_asset(idx, mat, 57, "glTF material"))
-            .transpose()?;
-
+        // Parse and validate all scalar/vector/UUID parameters BEFORE resolving
+        // or admitting any inventory asset so invalid inputs never consume no-copy items.
         let alpha_mode = spec.get("alpha_mode").and_then(Value::as_str).map(parse_alpha_mode).transpose()?;
         let base_color = json_f32_4(spec.get("base_color_factor"), "base_color_factor")?;
         let emissive = json_f32_3(spec.get("emissive_factor"), "emissive_factor")?;
@@ -1286,20 +1311,38 @@ impl App {
                 .map(|v| parse_uuid_value(v, "emissive_texture"))
                 .transpose()?,
         ];
-        let tex_slots = [
-            raw_tex_slots[0]
-                .map(|u| self.resolve_and_admit_prim_asset(idx, u, 0, "texture"))
-                .transpose()?,
-            raw_tex_slots[1]
-                .map(|u| self.resolve_and_admit_prim_asset(idx, u, 0, "texture"))
-                .transpose()?,
-            raw_tex_slots[2]
-                .map(|u| self.resolve_and_admit_prim_asset(idx, u, 0, "texture"))
-                .transpose()?,
-            raw_tex_slots[3]
-                .map(|u| self.resolve_and_admit_prim_asset(idx, u, 0, "texture"))
-                .transpose()?,
-        ];
+
+        // Preflight-resolve every referenced asset/texture and deduplicate
+        // inventory item admissions before admitting any no-copy item.
+        let mut items_to_admit: Vec<Uuid> = Vec::new();
+        let mut queue_admit = |item_opt: Option<Uuid>| {
+            if let Some(item_id) = item_opt
+                && !items_to_admit.contains(&item_id)
+            {
+                items_to_admit.push(item_id);
+            }
+        };
+        let resolved_asset = match asset_id {
+            Some(mat) => {
+                let (u, item_opt) = self.resolve_prim_asset_candidate(idx, mat, 57, "glTF material")?;
+                queue_admit(item_opt);
+                Some(u)
+            }
+            None => None,
+        };
+        let mut tex_slots: [Option<Uuid>; 4] = [None; 4];
+        for (slot_i, raw) in raw_tex_slots.into_iter().enumerate() {
+            if let Some(u) = raw {
+                let (resolved_u, item_opt) = self.resolve_prim_asset_candidate(idx, u, 0, "texture")?;
+                queue_admit(item_opt);
+                tex_slots[slot_i] = Some(resolved_u);
+            }
+        }
+        for item_id in items_to_admit {
+            self.build
+                .admit_item(&mut self.world, item_id, &[idx])
+                .map_err(|m| McpError::PermissionDenied(m.to_owned()))?;
+        }
 
         let mut updates = Vec::with_capacity(target_faces.len());
         for f in &target_faces {
@@ -1610,16 +1653,10 @@ impl App {
                 data: Vec::new(),
             }))?;
         } else if sculpt_texture.is_some() || sculpt_type.is_some() || invert.is_some() || mirror.is_some() {
-            let resolved_sculpt_texture = sculpt_texture
-                .map(|tex| self.resolve_and_admit_prim_asset(idx, tex, 0, "texture"))
-                .transpose()?;
             let mut sp = self.world.objects.get(idx).and_then(|o| o.extra.sculpt).unwrap_or(SculptParams {
                 texture: Uuid::nil(),
                 sculpt_type: 1,
             });
-            if let Some(tex) = resolved_sculpt_texture {
-                sp.texture = tex;
-            }
             if let Some(st) = sculpt_type {
                 let kind = match st.trim().to_ascii_lowercase().as_str() {
                     "sphere" => 1,
@@ -1630,6 +1667,17 @@ impl App {
                     other => return Err(McpError::InvalidParams(format!("unknown sculpt_type '{other}'"))),
                 };
                 sp.sculpt_type = (sp.sculpt_type & !0x07) | kind;
+            }
+            let (expected_asset_type, kind_label) = if (sp.sculpt_type & 0x07) == 5 {
+                (49, "mesh")
+            } else {
+                (0, "texture")
+            };
+            let resolved_sculpt_texture = sculpt_texture
+                .map(|tex| self.resolve_and_admit_prim_asset(idx, tex, expected_asset_type, kind_label))
+                .transpose()?;
+            if let Some(tex) = resolved_sculpt_texture {
+                sp.texture = tex;
             }
             if let Some(inv) = invert {
                 if inv {
@@ -1660,8 +1708,22 @@ impl App {
         }
 
         if let Some(flex) = flexible {
+            use crate::build::edits::{CLICK_ACTION_SIT, CLICK_ACTION_TOUCH, FLAGS_PHANTOM, FLAGS_TEMPORARY_ON_REZ, FLAGS_USE_PHYSICS};
             let enabled = flex.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let root_idx = crate::build::root_of(&self.world, idx);
             if !enabled {
+                if let Some(root) = self.world.objects.get_mut(root_idx) {
+                    let f = root.update_flags & !FLAGS_PHANTOM;
+                    root.update_flags = f;
+                    let (r_handle, r_local_id) = (root.key.region, root.key.local_id);
+                    self.mcp_send(NetCommand::Build(BuildCmd::SetFlags {
+                        handle: r_handle,
+                        local_id: r_local_id,
+                        physics: (f & FLAGS_USE_PHYSICS) != 0,
+                        temporary: (f & FLAGS_TEMPORARY_ON_REZ) != 0,
+                        phantom: false,
+                    }))?;
+                }
                 if let Some(o) = self.world.objects.get_mut(idx) {
                     o.extra.flexible = None;
                 }
@@ -1672,7 +1734,38 @@ impl App {
                     in_use: false,
                     data: Vec::new(),
                 }))?;
+                if let Some(o) = self.world.objects.get_mut(idx)
+                    && o.volume.path.curve_type == LL_PCODE_PATH_FLEXIBLE
+                {
+                    let mut v = o.volume;
+                    v.path.curve_type = LL_PCODE_PATH_LINE;
+                    v.constrain();
+                    v.sculpt = o.volume.sculpt;
+                    o.volume = v;
+                    o.shape_dirty = true;
+                    self.mcp_send(NetCommand::Build(BuildCmd::SetShape {
+                        handle,
+                        local_ids: vec![local_id],
+                        shape: v.to_raw(),
+                    }))?;
+                }
             } else {
+                let (can_flex, was_sit) = self
+                    .world
+                    .objects
+                    .get(idx)
+                    .map(|o| {
+                        (
+                            !o.volume.is_mesh() && matches!(o.volume.path.curve_type, LL_PCODE_PATH_LINE | LL_PCODE_PATH_FLEXIBLE),
+                            o.click_action == CLICK_ACTION_SIT,
+                        )
+                    })
+                    .unwrap_or((false, false));
+                if !can_flex {
+                    return Err(McpError::InvalidParams(
+                        "only line-path prims (not meshes or curved paths) can be made flexible".into(),
+                    ));
+                }
                 let cur = self.world.objects.get(idx).and_then(|o| o.extra.flexible);
                 let fp = FlexibleParams {
                     softness: flex
@@ -1699,6 +1792,28 @@ impl App {
                         .map(Vec3::from_array)
                         .unwrap_or(cur.map_or(Vec3::ZERO, |c| c.user_force)),
                 };
+                if was_sit {
+                    if let Some(o) = self.world.objects.get_mut(idx) {
+                        o.set_click_action(CLICK_ACTION_TOUCH);
+                    }
+                    self.mcp_send(NetCommand::Build(BuildCmd::SetClickAction {
+                        handle,
+                        local_ids: vec![local_id],
+                        action: CLICK_ACTION_TOUCH,
+                    }))?;
+                }
+                if let Some(root) = self.world.objects.get_mut(root_idx) {
+                    let f = (root.update_flags & !FLAGS_USE_PHYSICS) | FLAGS_PHANTOM;
+                    root.update_flags = f;
+                    let (r_handle, r_local_id) = (root.key.region, root.key.local_id);
+                    self.mcp_send(NetCommand::Build(BuildCmd::SetFlags {
+                        handle: r_handle,
+                        local_id: r_local_id,
+                        physics: false,
+                        temporary: (f & FLAGS_TEMPORARY_ON_REZ) != 0,
+                        phantom: true,
+                    }))?;
+                }
                 if let Some(o) = self.world.objects.get_mut(idx) {
                     o.extra.flexible = Some(fp);
                 }
@@ -1709,6 +1824,19 @@ impl App {
                     in_use: true,
                     data: pack_flexible(&fp),
                 }))?;
+                if let Some(o) = self.world.objects.get_mut(idx) {
+                    let mut v = o.volume;
+                    v.path.curve_type = LL_PCODE_PATH_FLEXIBLE;
+                    v.constrain();
+                    v.sculpt = o.volume.sculpt;
+                    o.volume = v;
+                    o.shape_dirty = true;
+                    self.mcp_send(NetCommand::Build(BuildCmd::SetShape {
+                        handle,
+                        local_ids: vec![local_id],
+                        shape: v.to_raw(),
+                    }))?;
+                }
             }
         }
 

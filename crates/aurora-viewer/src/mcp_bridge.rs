@@ -905,11 +905,12 @@ impl App {
                 });
                 // Attach op_id only when a real teleport is finishing so incidental
                 // region crossings never satisfy a pending teleport wait.
-                if self.world.teleporting
+                if (self.world.teleporting || self.world.last_arrival_was_teleport)
                     && let Some(op_id) = self.mcp_bridge.active_teleport_op.take()
                 {
                     payload["op_id"] = json!(op_id);
                 }
+                self.world.last_arrival_was_teleport = false;
                 self.mcp_bridge.push_event("teleport", "AgentMovementComplete", payload);
             }
             NetEvent::TeleportFailed { reason, code, region } => {
@@ -1205,11 +1206,16 @@ impl App {
                 } else if let Some(pending) = self.mcp_bridge.pending_notecard_saves.remove(request) {
                     match result {
                         Ok(inv_item) => {
+                            let confirmed_name = if !inv_item.name.is_empty() {
+                                inv_item.name.clone()
+                            } else {
+                                pending.name.unwrap_or_default()
+                            };
                             let _ = pending.reply_tx.send(Ok(ViewerResponse::Json(json!({
                                 "ok": true,
                                 "created": false,
                                 "item_id": pending.item_id.to_string(),
-                                "name": pending.name.unwrap_or_else(|| inv_item.name.clone()),
+                                "name": confirmed_name,
                                 "bytes": pending.bytes,
                             }))));
                         }
@@ -2685,6 +2691,9 @@ impl App {
                 if allow_flying {
                     self.world.agent.flying = true;
                 }
+                if self.mcp_bridge.mcp_walk.is_some() {
+                    self.mcp_finish_walk("interrupted");
+                }
                 let now = Instant::now();
                 let pilot =
                     crate::autopilot::AutoPilot::start(self.world.agent.position, target, false, now).with_stop_distance(stop_distance);
@@ -2788,6 +2797,10 @@ impl App {
                 let dest = Vec3::from_array(position);
                 let current_name = self.world.region_name();
                 let target_region = region_name.unwrap_or_else(|| current_name.clone());
+                let prev_tp_op = self.mcp_bridge.active_teleport_op;
+                if op_id != 0 {
+                    self.mcp_bridge.active_teleport_op = Some(op_id);
+                }
                 let sent = if (target_region.is_empty() || target_region.eq_ignore_ascii_case(&current_name))
                     && let Some(handle) = self.world.main_region
                 {
@@ -2805,10 +2818,10 @@ impl App {
                     })
                 };
                 if let Err(e) = sent {
+                    self.mcp_bridge.active_teleport_op = prev_tp_op;
                     let _ = reply_tx.send(Err(e));
                     return;
                 }
-                self.mcp_bridge.active_teleport_op = (op_id != 0).then_some(op_id);
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
                     "status": "teleport_initiated",
                     "note": "subscribe to the 'teleport' event source for AgentMovementComplete / TeleportFailed",
@@ -3828,9 +3841,13 @@ impl App {
                 self.start_mcp_landmark_create(name, folder_id, folder_path, timeout_ms, reply_tx);
             }
             ViewerRequest::TeleportLandmark { item_id, op_id } => {
+                let prev_tp_op = self.mcp_bridge.active_teleport_op;
+                if op_id != 0 {
+                    self.mcp_bridge.active_teleport_op = Some(op_id);
+                }
                 let resp = self.handle_mcp_teleport_landmark(item_id);
-                if resp.is_ok() {
-                    self.mcp_bridge.active_teleport_op = (op_id != 0).then_some(op_id);
+                if resp.is_err() {
+                    self.mcp_bridge.active_teleport_op = prev_tp_op;
                 }
                 let _ = reply_tx.send(resp);
             }
@@ -3839,9 +3856,13 @@ impl App {
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::TeleportHome { op_id } => {
+                let prev_tp_op = self.mcp_bridge.active_teleport_op;
+                if op_id != 0 {
+                    self.mcp_bridge.active_teleport_op = Some(op_id);
+                }
                 let resp = self.handle_mcp_teleport_home();
-                if resp.is_ok() {
-                    self.mcp_bridge.active_teleport_op = (op_id != 0).then_some(op_id);
+                if resp.is_err() {
+                    self.mcp_bridge.active_teleport_op = prev_tp_op;
                 }
                 let _ = reply_tx.send(resp);
             }
@@ -4053,10 +4074,15 @@ impl App {
                 // applied and saved by the frame's settings pass, as a
                 // change made in Preferences or Debug Settings
                 self.folders.settings_changed = true;
+                let canonical_current = crate::settings::registry::entries(&self.settings, &defaults)
+                    .into_iter()
+                    .find(|e| e.key == canonical_key)
+                    .map(|e| e.value)
+                    .unwrap_or(value);
                 Ok(ViewerResponse::SettingMutated {
                     key: canonical_key,
                     previous_value: prev_val,
-                    current_value: value,
+                    current_value: canonical_current,
                 })
             }
             Err(err) => Err(McpError::InvalidParams(format!("Failed to set '{canonical_key}': {err}"))),
@@ -5858,26 +5884,51 @@ impl App {
                     }
                 }
                 RollbackAction::RestoreCamera {
-                    mode: _,
+                    mode,
                     position,
                     focus,
                     fov,
                 } => {
+                    let restore_mode = |app: &mut Self| {
+                        if mode == "Mouselook" {
+                            app.camera.change_to_mouselook(&mut app.world.agent, &app.settings.camera, false);
+                            app.set_mouselook_grab(app.camera.mouselook());
+                        } else if mode == "ThirdPerson" {
+                            app.camera.set_view(
+                                Vec3::from_array(position),
+                                Vec3::from_array(focus),
+                                &mut app.world.agent,
+                                &app.settings.camera,
+                            );
+                        }
+                    };
                     if let Some(slot_id) = self.mcp_bridge.camera_free_slot.take() {
                         // Release only the matching agent-owned slot; restores a
-                        // saved user-owned free camera if one was active before.
-                        self.camera.end_agent_free(slot_id, &self.settings.camera);
+                        // saved user-owned free camera if one was active before,
+                        // or restores the saved non-free camera mode (e.g. mouselook).
+                        if self.camera.end_agent_free(slot_id, &self.settings.camera) {
+                            if self.camera.free().is_none() {
+                                restore_mode(self);
+                            }
+                            self.settings.camera.fov = fov;
+                            self.camera.fov_y = fov;
+                            restored += 1;
+                        }
                     } else if self.camera.free().is_none() {
-                        self.camera.set_view(
-                            Vec3::from_array(position),
-                            Vec3::from_array(focus),
-                            &mut self.world.agent,
-                            &self.settings.camera,
-                        );
+                        if mode == "Mouselook" {
+                            restore_mode(self);
+                        } else {
+                            self.camera.set_view(
+                                Vec3::from_array(position),
+                                Vec3::from_array(focus),
+                                &mut self.world.agent,
+                                &self.settings.camera,
+                            );
+                        }
+                        self.settings.camera.fov = fov;
+                        self.camera.fov_y = fov;
+                        restored += 1;
                     }
-                    self.settings.camera.fov = fov;
-                    self.camera.fov_y = fov;
-                    restored += 1;
                 }
                 RollbackAction::ResetPoser => {
                     self.mcp_bridge.mcp_poses.clear();
@@ -7591,9 +7642,9 @@ impl App {
         };
         let act = action.trim().to_ascii_lowercase();
         if act == "stand" || act == "stand_up" {
+            self.mcp_send(NetCommand::OneShotControl(aurora_net::control::STAND_UP))?;
             self.world.agent.seated = false;
             self.world.agent.ground_sit = false;
-            self.send(NetCommand::OneShotControl(aurora_net::control::STAND_UP));
             return Ok(ViewerResponse::Json(json!({
                 "ok": true,
                 "action": "stand",
@@ -7610,11 +7661,11 @@ impl App {
             ));
         };
         let off = offset.map(Vec3::from_array).unwrap_or(Vec3::ZERO);
-        self.send(NetCommand::RequestSit {
+        self.mcp_send(NetCommand::RequestSit {
             handle,
             target,
             offset: off,
-        });
+        })?;
         Ok(ViewerResponse::Json(json!({
             "ok": true,
             "action": "sit",
@@ -10273,5 +10324,50 @@ mod tests {
         assert_eq!(bridge.mcp_capture_hud_override(), Some(false));
         bridge.pending_captures.front_mut().unwrap().include_hud = true;
         assert_eq!(bridge.mcp_capture_hud_override(), Some(true));
+    }
+
+    #[test]
+    fn world_arrival_preserves_teleport_flag_after_apply_clears_teleporting() {
+        let mut w = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        let handle = 0x1000_0000_u64;
+        // Initial login arrival sets `arrived_once = true` without being a teleport.
+        let _ = w.apply(NetEvent::AgentMovementComplete {
+            handle,
+            position: Vec3::new(128.0, 128.0, 25.0),
+            look_at: Vec3::X,
+        });
+        assert!(!w.last_arrival_was_teleport);
+
+        w.teleporting = true;
+        let _ = w.apply(NetEvent::AgentMovementComplete {
+            handle,
+            position: Vec3::new(128.0, 128.0, 25.0),
+            look_at: Vec3::X,
+        });
+        assert!(!w.teleporting, "World::apply clears teleporting");
+        assert!(
+            w.last_arrival_was_teleport,
+            "last_arrival_was_teleport must survive World::apply so MCP correlates active_teleport_op"
+        );
+
+        // Incidental region crossing (neither teleporting nor TeleportLocal) must clear it.
+        let _ = w.apply(NetEvent::AgentMovementComplete {
+            handle,
+            position: Vec3::new(129.0, 128.0, 25.0),
+            look_at: Vec3::X,
+        });
+        assert!(
+            !w.last_arrival_was_teleport,
+            "incidental crossing must not be treated as a teleport arrival"
+        );
+
+        // Local teleport sets last_arrival_was_teleport as well.
+        let _ = w.apply(NetEvent::TeleportLocal { flying: false });
+        let _ = w.apply(NetEvent::AgentMovementComplete {
+            handle,
+            position: Vec3::new(64.0, 64.0, 30.0),
+            look_at: Vec3::X,
+        });
+        assert!(w.last_arrival_was_teleport);
     }
 }

@@ -446,6 +446,41 @@ impl BuildTool {
     /// before its id goes on the prims `objects`: LLSelectMgr::selectionSetImage,
     /// selectionSetGLTFMaterial and LLPanelVolume::setLightTextureID. A no-copy
     /// item goes on one object only; a worn object takes only what
+    /// Non-consuming preflight check for [`Self::admit_item`]: verifies copy
+    /// rules, worn-attachment restrictions, contents readiness, and drop
+    /// acceptance without moving or consuming any no-copy inventory item.
+    pub fn check_admit_item(&mut self, world: &World, item_id: Uuid, objects: &[usize]) -> Result<(), &'static str> {
+        let inv = &world.inventory;
+        let Some(item) = rules::original(inv, item_id).and_then(|id| inv.items.get(&id)).cloned() else {
+            return Ok(());
+        };
+        let agent = world.agent_id;
+        let mut objects = objects.to_vec();
+        objects.sort_unstable();
+        objects.dedup();
+        if selection_copy_denied(&item, agent, objects.len()) {
+            return Err(aurora_i18n::tr!("texture-library-no-copy-multiple"));
+        }
+        if objects.iter().any(|&idx| contents_drop::worn_refused(world, idx, &item)) {
+            return Err(contents_drop::worn_refusal_text(&item, agent));
+        }
+        if !requires_contents(inv, &item, agent) {
+            return Ok(());
+        }
+        let mut waiting = false;
+        for &idx in &objects {
+            waiting |= !self.contents_ready(world, idx);
+        }
+        if waiting {
+            return Err(aurora_i18n::tr!("build-ui-texture-paste-wait-contents"));
+        }
+        let missing: Vec<usize> = objects.into_iter().filter(|&idx| !self.holds(world, idx, &item)).collect();
+        if missing.iter().any(|&idx| contents_drop::accepts(world, idx, &item).is_err()) {
+            return Err(aurora_i18n::tr!("texture-library-locked"));
+        }
+        Ok(())
+    }
+
     /// `contents_drop::worn_rights` allows, a Library item included, like
     /// TextureApplyFunctor; a restricted item goes into each object's
     /// contents (moved when it cannot be copied). Without an item (a typed id,

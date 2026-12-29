@@ -16,6 +16,18 @@ pub(super) struct PendingLandmark {
 }
 
 impl App {
+    fn mcp_send_direct_im(&mut self, to: Uuid, text: &str) -> Result<(), McpError> {
+        if !self.world.rlva_can_start_im(to) {
+            return Err(McpError::PermissionDenied("RLVa prevents sending IM to that resident".into()));
+        }
+        self.mcp_send(NetCommand::SendIm {
+            to,
+            message: text.to_owned(),
+        })?;
+        self.world.own_im(to, text);
+        Ok(())
+    }
+
     pub(super) fn handle_mcp_im_sessions_list(&self) -> ViewerResponse {
         let mut sessions: Vec<Value> = self
             .world
@@ -155,13 +167,7 @@ impl App {
             }
             if normalized.len() == 1 {
                 let to = normalized[0];
-                if !self.world.rlva_can_start_im(to) {
-                    return Err(McpError::PermissionDenied("RLVa prevents sending IM to that resident".into()));
-                }
-                self.mcp_send(NetCommand::SendIm {
-                    to,
-                    message: text.to_owned(),
-                })?;
+                self.mcp_send_direct_im(to, text)?;
                 return Ok(ViewerResponse::Json(json!({
                     "ok": true,
                     "kind": "im",
@@ -247,13 +253,7 @@ impl App {
         let to = target_uuid
             .or(session_id)
             .ok_or_else(|| McpError::InvalidParams("provide 'target_uuid', 'group_id', 'session_id', or 'participants'".into()))?;
-        if !self.world.rlva_can_start_im(to) {
-            return Err(McpError::PermissionDenied("RLVa prevents sending IM to that resident".into()));
-        }
-        self.mcp_send(NetCommand::SendIm {
-            to,
-            message: text.to_owned(),
-        })?;
+        self.mcp_send_direct_im(to, text)?;
         Ok(ViewerResponse::Json(json!({
             "ok": true,
             "kind": "im",

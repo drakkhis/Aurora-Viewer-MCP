@@ -772,6 +772,11 @@ impl App {
                     Ok(it) => it.clone(),
                     Err(e) => return Some(Err(e)),
                 };
+                if !self.build.contents_removable(&self.world, idx) {
+                    return Some(Err(McpError::PermissionDenied(
+                        "cannot remove items from this object's contents".into(),
+                    )));
+                }
                 self.build.remove_item(&self.world, idx, it.item_id);
                 self.flush_build();
                 self.relist(p.object_uuid);
