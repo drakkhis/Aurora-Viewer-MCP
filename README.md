@@ -184,7 +184,7 @@ For the complete list of base viewer command-line flags (`--title`, `--fps-limit
 
 - **Open issues here, not upstream:** Please report bugs, feature requests, and questions related to the **MCP server, `aurora-mcp-stdio`, In-Viewer Agent Chat, `--headless` / `--offscreen-gpu`, or fork builds** in **[drakkhis/Aurora-Viewer-MCP/issues](https://github.com/drakkhis/Aurora-Viewer-MCP/issues)** — **do not** open MCP or Agent Chat issues on upstream `Aurora-Viewer/Aurora-Viewer`.
 - **Security reports:** Please report vulnerabilities privately following [SECURITY.md](SECURITY.md).
-- **Upstream tracking:** Base upstream history (`main` / `upstream/main`) is kept separated from fork development so upstream viewer improvements can be synced cleanly over time.
+- **Upstream tracking:** Base upstream history (`upstream-main` / `upstream/main`) is kept separated from fork development on `main` so upstream viewer improvements can be synced cleanly over time.
 
 ---
 
