@@ -537,6 +537,8 @@ impl App {
                 if tested_slots.contains(&idx) || obj.full_id == self.world.agent_id {
                     continue;
                 }
+            let can_name = self.world.rlva_can_name(obj.full_id);
+            if include_avatars && !self.world.rlva.has("shownearby") {
                 let cap = best.as_ref().map_or(max_distance, |b| b.distance);
                 if let Some((dist, normal)) = obb_hit(&self.world, idx, obj, cap) {
                     consider(
@@ -548,14 +550,15 @@ impl App {
                             normal,
                             local_id: Some(obj.key.local_id),
                             object_uuid: None,
-                            avatar_uuid: Some(obj.full_id),
-                            name: Some(self.world.social.name_of(&obj.full_id)),
+                            avatar_uuid: if can_name { Some(obj.full_id) } else { None },
+                            name: Some(self.world.rlva_name_unless_hidden(obj.full_id)),
                             face: None,
                             uv: None,
                             st: None,
                         },
                     );
                 }
+            }
             }
         }
 
@@ -854,6 +857,12 @@ impl App {
         timeout_ms: u64,
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
+        if self.world.rlva.has("showworldmap") {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "RLVa @showworldmap prevents using the world map".into(),
+            )));
+            return;
+        }
         if let Some(ref q) = name {
             if let Some((gx, gy)) = self.world.map.region_by_name(q)
                 && let Some((_, sim)) = self.world.map.sim_at(gx, gy)
@@ -1136,6 +1145,18 @@ impl App {
         let resolved: serde_json::Map<String, Value> = resolve_uuids
             .iter()
             .map(|id| {
+                if !self.world.rlva_can_name(*id) {
+                    let hidden = self.world.rlva_name_unless_hidden(*id);
+                    return (
+                        id.to_string(),
+                        json!({
+                            "complete_name": hidden,
+                            "display_name": hidden,
+                            "legacy_name": hidden,
+                            "username": Value::Null,
+                        }),
+                    );
+                }
                 let info = self.world.social.avatar_names.get(id);
                 let complete = self
                     .world
@@ -1235,6 +1256,12 @@ impl App {
         timeout_ms: u64,
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
+        if !self.world.rlva_can_name(agent_id) {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "RLVa prevents viewing that resident's profile".into(),
+            )));
+            return;
+        }
         if !refresh && let Some(p) = self.world.profiles.get(&agent_id) {
             let _ = reply_tx.send(Ok(ViewerResponse::Json(serialize_profile(p, &self.world))));
             return;

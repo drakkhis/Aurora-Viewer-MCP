@@ -3203,6 +3203,14 @@ impl Camera {
             // nor does a preset take the seat's camera away
             self.seat_camera_aside = false;
         }
+        if world.rlva.camera_view_held() {
+            if self.free.is_some() {
+                self.end_free(&settings);
+            }
+            if self.fixed_view.is_some() {
+                self.release_fixed_view();
+            }
+        }
         self.update_unrestricted(world, &settings, s.fov, f);
         self.read_rlva_references(world, &settings, f);
         // (on its way from the shoulder to the eyes too: a seat may take the

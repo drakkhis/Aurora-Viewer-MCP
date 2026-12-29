@@ -471,6 +471,14 @@ struct McpWalk {
 }
 
 /// Main-thread state for the Model Context Protocol (MCP) bridge.
+/// Cursors of RLVa-filtered world chat, script-debug, and IM queues captured
+/// right before `World::apply_received` so MCP publishes only accepted lines.
+pub(super) struct McpWorldEventSnap {
+    chat_end: u64,
+    script_pushed: u64,
+    im_ends: Vec<(Uuid, u64)>,
+}
+
 #[derive(Default)]
 pub struct McpBridge {
     /// The MCP camera holds the free camera (`set_free_view`) with this slot id:
@@ -784,10 +792,18 @@ impl App {
     }
 
     fn build_mcp_status_snapshot(&self, renderer: Option<&Renderer>) -> Value {
-        let region_name = if self.in_world() {
-            self.world.region_name()
-        } else {
+        let hide_loc = self.world.rlva.has("showloc");
+        let region_name = if !self.in_world() {
             "Offline".to_string()
+        } else if hide_loc {
+            self.world.rlva_region_label()
+        } else {
+            self.world.region_name()
+        };
+        let parcel_name = if hide_loc {
+            self.world.rlva_parcel_label()
+        } else {
+            self.world.parcel_name.clone()
         };
         let region_info = self
             .world
@@ -797,8 +813,17 @@ impl App {
         let is_estate_manager =
             region_info.is_some_and(|i| i.is_estate_manager || i.owner == self.world.agent_id) || self.world.god_level > 0;
         let is_region_owner = region_info.is_some_and(|i| i.owner == self.world.agent_id);
-        let region_owner_id = region_info.map(|i| i.owner.to_string());
+        let region_owner_id = if hide_loc {
+            None
+        } else {
+            region_info.map(|i| i.owner.to_string())
+        };
         let pos = self.world.agent.position;
+        let pos_json = if hide_loc {
+            Value::Null
+        } else {
+            json!([pos.x, pos.y, pos.z])
+        };
         let rot = self.world.agent.body_rotation();
         let vel = self.world.agent.velocity;
         let (w, h) = renderer.map_or((0, 0), |r| r.size());
@@ -826,8 +851,8 @@ impl App {
             "is_region_owner": is_region_owner,
             "region_owner_id": region_owner_id,
             "can_manage_estate": is_estate_manager,
-            "parcel_name": self.world.parcel_name,
-            "position": [pos.x, pos.y, pos.z],
+            "parcel_name": parcel_name,
+            "position": pos_json,
             "rotation_quat": [rot.x, rot.y, rot.z, rot.w],
             "velocity": [vel.x, vel.y, vel.z],
             "flying": self.world.agent.flying,
@@ -843,42 +868,129 @@ impl App {
         })
     }
 
+    /// Snapshot of post-RLVa chat/IM/script-debug cursors taken right before
+    /// `World::apply_received` so MCP only publishes lines accepted by RLVa.
+    pub(super) fn mcp_snapshot_world_event_cursors(&self) -> Option<McpWorldEventSnap> {
+        if !self.mcp_bridge.is_active() {
+            return None;
+        }
+        Some(McpWorldEventSnap {
+            chat_end: self.world.chat_clock.first + self.world.chat.len() as u64,
+            script_pushed: self.world.script_debug.pushed,
+            im_ends: self
+                .world
+                .social
+                .ims
+                .iter()
+                .map(|s| (s.other, s.clock.first + s.lines.len() as u64))
+                .collect(),
+        })
+    }
+
+    /// Publishes MCP chat, script-debug, and IM events from lines accepted into
+    /// `World` after RLVa filtering (`World::apply_received`).
+    pub(super) fn mcp_observe_world_applied(&mut self, before: McpWorldEventSnap) {
+        if !self.mcp_bridge.is_active() {
+            return;
+        }
+        // 1. Accepted local/object/system chat lines.
+        let chat_first = self.world.chat_clock.first;
+        let chat_end = chat_first + self.world.chat.len() as u64;
+        if chat_end > before.chat_end {
+            let skip = before.chat_end.saturating_sub(chat_first) as usize;
+            for line in self.world.chat.iter().skip(skip) {
+                if line.origin != crate::world::Origin::Live || line.blocked {
+                    continue;
+                }
+                let source_id = if line.anonymous() { Uuid::nil() } else { line.source };
+                self.mcp_bridge.push_event(
+                    "chat",
+                    "ChatFromSimulator",
+                    json!({
+                        "from_name": line.from,
+                        "source_id": source_id.to_string(),
+                        "kind": format!("{:?}", line.kind),
+                        "message": line.text,
+                    }),
+                );
+            }
+        }
+
+        // 2. Accepted script-debug lines (owner-only, post-filter).
+        let new_scripts = self.world.script_debug.pushed.wrapping_sub(before.script_pushed) as usize;
+        if new_scripts > 0 {
+            let take = new_scripts.min(self.world.script_debug.lines.len());
+            let skip = self.world.script_debug.lines.len().saturating_sub(take);
+            for line in self.world.script_debug.lines.iter().skip(skip) {
+                if line.origin != crate::world::Origin::Live || line.blocked {
+                    continue;
+                }
+                self.mcp_bridge.push_event(
+                    "script",
+                    "ScriptError",
+                    json!({
+                        "from_name": line.from,
+                        "source_id": line.source.to_string(),
+                        "kind": format!("{:?}", line.kind),
+                        "message": line.text,
+                    }),
+                );
+            }
+        }
+
+        // 3. Accepted IM / conference / group chat lines.
+        for sess in &self.world.social.ims {
+            let prev_end = before
+                .im_ends
+                .iter()
+                .find(|(id, _)| *id == sess.other)
+                .map_or(0, |(_, end)| *end);
+            let cur_first = sess.clock.first;
+            let cur_end = cur_first + sess.lines.len() as u64;
+            if cur_end <= prev_end {
+                continue;
+            }
+            let skip = prev_end.saturating_sub(cur_first) as usize;
+            let is_group = self.world.groups.is_member(&sess.other) || self.world.groups.sessions.contains_key(&sess.other);
+            for line in sess.lines.iter().skip(skip) {
+                if line.origin != crate::world::Origin::Live || line.blocked {
+                    continue;
+                }
+                let hide_sender = !is_group && line.source != self.world.agent_id && !self.world.rlva_can_name(line.source);
+                let from_id = if hide_sender { Uuid::nil() } else { line.source };
+                let from_name = if hide_sender {
+                    self.world.rlva_name_unless_hidden(line.source)
+                } else {
+                    line.from.clone()
+                };
+                let session_id = if !is_group && !self.world.rlva_can_name(sess.other) {
+                    Uuid::nil()
+                } else {
+                    sess.other
+                };
+                self.mcp_bridge.push_event(
+                    "im",
+                    "InstantMessage",
+                    json!({
+                        "from_agent_id": from_id.to_string(),
+                        "from_name": from_name,
+                        "message": line.text,
+                        "session_id": session_id.to_string(),
+                    }),
+                );
+            }
+        }
+    }
+
     /// Observes incoming `NetEvent`s for MCP script reads/compiles and event subscriptions.
     pub(super) fn mcp_observe_event(&mut self, ev: &NetEvent) {
         if !self.mcp_bridge.is_active() {
             return;
         }
         match ev {
-            NetEvent::Chat(msg) => {
-                let chat_payload = json!({
-                    "from_name": msg.from_name,
-                    "source_id": msg.source_id.to_string(),
-                    "owner_id": msg.owner_id.to_string(),
-                    "chat_type": format!("{:?}", msg.chat_type),
-                    "source_type": format!("{:?}", msg.source_type),
-                    "message": msg.message,
-                    "position": [msg.position.x, msg.position.y, msg.position.z],
-                });
-                if msg.chat_type == aurora_net::ChatType::Debug {
-                    self.mcp_bridge.push_event("chat", "ChatFromSimulator", chat_payload.clone());
-                    self.mcp_bridge.push_event("script", "ScriptError", chat_payload);
-                } else {
-                    self.mcp_bridge.push_event("chat", "ChatFromSimulator", chat_payload);
-                }
-            }
-            NetEvent::InstantMessage(im) => {
-                self.mcp_bridge.push_event(
-                    "im",
-                    "InstantMessage",
-                    json!({
-                        "from_agent_id": im.from_agent_id.to_string(),
-                        "from_name": im.from_name,
-                        "message": im.message,
-                        "dialog": im.dialog,
-                        "session_id": im.session_id.to_string(),
-                    }),
-                );
-            }
+            // Chat and InstantMessage events are published after RLVa-filtered
+            // `World::apply_received` via `mcp_observe_world_applied`.
+            NetEvent::Chat(_) | NetEvent::InstantMessage(_) => {}
             NetEvent::TeleportStarted { flags } => {
                 self.mcp_bridge.push_event(
                     "teleport",
@@ -887,21 +999,31 @@ impl App {
                 );
             }
             NetEvent::TeleportProgress { message, flags } => {
+                let hide_loc = self.world.rlva.has("showloc");
+                let msg = if hide_loc {
+                    self.world.rlva_filter_text(message).into_owned()
+                } else {
+                    message.clone()
+                };
                 self.mcp_bridge
-                    .push_event("teleport", "TeleportProgress", json!({ "message": message, "flags": flags }));
+                    .push_event("teleport", "TeleportProgress", json!({ "message": msg, "flags": flags }));
             }
             NetEvent::AgentMovementComplete { handle, position, .. } => {
-                let region_name = self
-                    .world
-                    .regions
-                    .get(handle)
-                    .and_then(|r| r.info.as_ref())
-                    .map(|i| i.name.clone())
-                    .unwrap_or_else(|| self.world.region_name());
+                let hide_loc = self.world.rlva.has("showloc");
+                let region_name = if hide_loc {
+                    self.world.rlva_region_label()
+                } else {
+                    self.world
+                        .regions
+                        .get(handle)
+                        .and_then(|r| r.info.as_ref())
+                        .map(|i| i.name.clone())
+                        .unwrap_or_else(|| self.world.region_name())
+                };
                 let mut payload = json!({
-                    "handle": handle,
+                    "handle": if hide_loc { Value::Null } else { json!(handle) },
                     "region_name": region_name,
-                    "position": [position.x, position.y, position.z],
+                    "position": if hide_loc { Value::Null } else { json!([position.x, position.y, position.z]) },
                 });
                 // Attach op_id only when a real teleport is finishing so incidental
                 // region crossings never satisfy a pending teleport wait.
@@ -915,13 +1037,14 @@ impl App {
             }
             NetEvent::TeleportFailed { reason, code, region } => {
                 let op_id = self.mcp_bridge.active_teleport_op.take();
+                let hide_loc = self.world.rlva.has("showloc");
                 self.mcp_bridge.push_event(
                     "teleport",
                     "TeleportFailed",
                     json!({
-                        "reason": reason,
+                        "reason": if hide_loc { self.world.rlva_filter_text(reason).into_owned() } else { reason.clone() },
                         "code": code,
-                        "region": region,
+                        "region": if hide_loc { self.world.rlva_region_label() } else { region.clone() },
                         "op_id": op_id,
                     }),
                 );
@@ -941,29 +1064,38 @@ impl App {
             NetEvent::MainRegionChanged { handle } => {
                 self.flush_mcp_object_releases();
                 self.mcp_bridge.clear_session_caches(true);
-                let region_name = self
-                    .world
-                    .regions
-                    .get(handle)
-                    .and_then(|r| r.info.as_ref())
-                    .map(|i| i.name.clone())
-                    .unwrap_or_else(|| self.world.region_name());
+                let hide_loc = self.world.rlva.has("showloc");
+                let region_name = if hide_loc {
+                    self.world.rlva_region_label()
+                } else {
+                    self.world
+                        .regions
+                        .get(handle)
+                        .and_then(|r| r.info.as_ref())
+                        .map(|i| i.name.clone())
+                        .unwrap_or_else(|| self.world.region_name())
+                };
                 self.mcp_bridge.push_event(
                     "region",
                     "MainRegionChanged",
                     json!({
-                        "handle": handle,
+                        "handle": if hide_loc { Value::Null } else { json!(handle) },
                         "region_name": region_name,
                     }),
                 );
             }
             NetEvent::RegionRestart(notice) => {
+                let hide_loc = self.world.rlva.has("showloc");
                 self.mcp_bridge.push_event(
                     "region",
                     "RegionRestart",
                     json!({
                         "seconds": notice.seconds,
-                        "region": notice.region,
+                        "region": if hide_loc {
+                            notice.region.as_ref().map(|_| self.world.rlva_region_label())
+                        } else {
+                            notice.region.clone()
+                        },
                         "opensim": notice.opensim,
                     }),
                 );
@@ -989,14 +1121,20 @@ impl App {
                 self.mcp_bridge.push_event("region", "LoggedOut", json!({}));
             }
             NetEvent::Alert { message } => {
-                self.mcp_bridge.push_event("region", "Alert", json!({ "message": message }));
+                let msg = self.world.rlva_filter_text(message).into_owned();
+                self.mcp_bridge.push_event("region", "Alert", json!({ "message": msg }));
             }
             NetEvent::MeanCollisions(list) if !list.is_empty() => {
                 let items: Vec<Value> = list
                     .iter()
                     .map(|c| {
+                        let perp = if self.world.rlva_can_name(c.perp) {
+                            c.perp.to_string()
+                        } else {
+                            Uuid::nil().to_string()
+                        };
                         json!({
-                            "perp": c.perp.to_string(),
+                            "perp": perp,
                             "time": c.time,
                             "magnitude": c.magnitude,
                             "kind": c.kind,
@@ -1171,7 +1309,10 @@ impl App {
                                     )));
                                     return;
                                 };
-                                self.send(NetCommand::Build(drop.command));
+                                if let Err(e) = self.mcp_send(NetCommand::Build(drop.command)) {
+                                    let _ = pending.reply_tx.send(Err(e));
+                                    return;
+                                }
                                 self.build.contents_changed(target.object_uuid);
                                 self.build.request_contents(&self.world, idx, true);
                                 self.flush_build();
@@ -1478,11 +1619,12 @@ impl App {
                             name: assigned_name.clone(),
                         }));
                     }
+                    let hide_loc = self.world.rlva.has("showloc");
                     let rezzed_payload = json!({
                         "local_id": local_id,
                         "uuid": object_uuid.to_string(),
                         "name": assigned_name,
-                        "position": pos,
+                        "position": if hide_loc { Value::Null } else { json!(pos) },
                     });
                     self.mcp_bridge.push_event("script", "ObjectRezzed", rezzed_payload);
                     let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
@@ -2013,6 +2155,7 @@ impl App {
         // 6. Voice speaker activity, notification prompts/offers, and radar deltas
         if self.mcp_bridge.events.is_some()
             && self.voice.connected
+            && !self.world.rlva.has("shownearby")
             && self
                 .mcp_bridge
                 .last_voice_poll
@@ -2020,16 +2163,18 @@ impl App {
         {
             self.mcp_bridge.last_voice_poll = Some(Instant::now());
             let agent_id = self.world.agent_id;
+            let world = &self.world;
             let bridge = &mut self.mcp_bridge;
             self.voice.for_each_level(agent_id, |id, level, speaking| {
                 let was_speaking = bridge.last_voice_speaking.get(&id).copied().unwrap_or(false);
                 if was_speaking != speaking {
                     bridge.last_voice_speaking.insert(id, speaking);
+                    let can_name = id == agent_id || world.rlva_can_name(id);
                     bridge.push_event(
                         "voice",
                         "SpeakerChanged",
                         json!({
-                            "avatar_uuid": id.to_string(),
+                            "avatar_uuid": if can_name { id.to_string() } else { Uuid::nil().to_string() },
                             "speaking": speaking,
                             "level": level,
                         }),
@@ -2228,7 +2373,7 @@ impl App {
         if self.mcp_bridge.events.is_none() {
             return;
         }
-        if !self.in_world() {
+        if !self.in_world() || self.world.rlva.has("shownearby") {
             self.mcp_bridge.known_radar_avatars.clear();
             self.mcp_bridge.radar_seeded = false;
             self.mcp_bridge.last_radar_poll = None;
@@ -2286,26 +2431,31 @@ impl App {
         seen.clear();
         self.mcp_bridge.radar_seen_scratch = seen;
 
+        let hide_loc = self.world.rlva.has("showloc");
         for (id, name, pos, dist) in entered {
             self.mcp_bridge.known_radar_avatars.insert(id, name.clone());
+            let can_name = self.world.rlva_can_name(id);
+            let display = if can_name { name } else { self.world.rlva_name_unless_hidden(id) };
             self.mcp_bridge.push_event(
                 "radar",
                 "AvatarEntered",
                 json!({
-                    "uuid": id.to_string(),
-                    "name": name,
-                    "position": pos,
+                    "uuid": if can_name { id.to_string() } else { Uuid::nil().to_string() },
+                    "name": display,
+                    "position": if hide_loc { Value::Null } else { json!(pos) },
                     "distance_m": (dist * 100.0).round() / 100.0,
                 }),
             );
         }
         for (id, name) in left {
+            let can_name = self.world.rlva_can_name(id);
+            let display = if can_name { name } else { self.world.rlva_name_unless_hidden(id) };
             self.mcp_bridge.push_event(
                 "radar",
                 "AvatarLeft",
                 json!({
-                    "uuid": id.to_string(),
-                    "name": name,
+                    "uuid": if can_name { id.to_string() } else { Uuid::nil().to_string() },
+                    "name": display,
                 }),
             );
         }
@@ -2397,7 +2547,13 @@ impl App {
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(status)));
             }
             ViewerRequest::CapabilitiesRefresh => {
-                let region_name = self.in_world().then(|| self.world.region_name());
+                let region_name = self.in_world().then(|| {
+                    if self.world.rlva.has("showloc") {
+                        self.world.rlva_region_label()
+                    } else {
+                        self.world.region_name()
+                    }
+                });
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
                     "refreshed": true,
                     "connected": self.in_world(),
@@ -2405,7 +2561,13 @@ impl App {
                 }))));
             }
             ViewerRequest::CapabilitiesSummary => {
-                let region_name = self.in_world().then(|| self.world.region_name());
+                let region_name = self.in_world().then(|| {
+                    if self.world.rlva.has("showloc") {
+                        self.world.rlva_region_label()
+                    } else {
+                        self.world.region_name()
+                    }
+                });
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
                     "connected": self.in_world(),
                     "agent_id": self.world.agent_id.to_string(),
@@ -2475,7 +2637,14 @@ impl App {
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::RadarScanAvatars { max_radius_m, limit } => {
+                if self.world.rlva.has("shownearby") {
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                        "RLVa @shownearby prevents scanning nearby avatars".into(),
+                    )));
+                    return;
+                }
                 self.world.objects.refresh_labelled();
+                let hide_loc = self.world.rlva.has("showloc");
                 let me = self.world.agent.position;
                 let mut rows: Vec<(f32, usize, Vec3)> = self
                     .world
@@ -2499,17 +2668,23 @@ impl App {
                     .into_iter()
                     .filter_map(|(dist, idx, wpos)| {
                         let o = self.world.objects.get(idx)?;
+                        let is_self = o.full_id == self.world.agent_id;
+                        let can_name = is_self || self.world.rlva_can_name(o.full_id);
                         let anims = radar_avatar_animations(&self.world, &asset_ids, &o.full_id);
-                        let name = self.world.social.display_name_of(&o.full_id);
+                        let name = if is_self {
+                            self.world.social.display_name_of(&o.full_id)
+                        } else {
+                            self.world.rlva_name_unless_hidden(o.full_id)
+                        };
                         Some(json!({
-                            "uuid": o.full_id.to_string(),
+                            "uuid": if can_name { o.full_id.to_string() } else { Uuid::nil().to_string() },
                             "local_id": o.key.local_id,
                             "name": name,
-                            "position": [wpos.x, wpos.y, wpos.z],
+                            "position": if hide_loc { Value::Null } else { json!([wpos.x, wpos.y, wpos.z]) },
                             "distance_m": (dist * 100.0).round() / 100.0,
                             "sitting_on": o.parent_id,
                             "animations": anims,
-                            "is_self": o.full_id == self.world.agent_id,
+                            "is_self": is_self,
                         }))
                     })
                     .collect();
@@ -2850,6 +3025,12 @@ impl App {
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::CameraControl { command } => {
+                if self.world.rlva.camera_view_held() && !matches!(command, CameraCommand::FollowAvatar | CameraCommand::Release) {
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                        "RLVa restricts moving the camera".into(),
+                    )));
+                    return;
+                }
                 let prev_action = RollbackAction::RestoreCamera {
                     mode: format!("{:?}", self.camera.mode),
                     position: [self.camera.position.x, self.camera.position.y, self.camera.position.z],
@@ -2940,10 +3121,11 @@ impl App {
                     }
                 }
                 self.mcp_bridge.last_offscreen_render = None;
+                let hide_loc = self.world.rlva.has("showloc");
                 let state = json!({
                     "mode": format!("{:?}", self.camera.mode),
-                    "position": [self.camera.position.x, self.camera.position.y, self.camera.position.z],
-                    "focus": [self.camera.target.x, self.camera.target.y, self.camera.target.z],
+                    "position": if hide_loc { Value::Null } else { json!([self.camera.position.x, self.camera.position.y, self.camera.position.z]) },
+                    "focus": if hide_loc { Value::Null } else { json!([self.camera.target.x, self.camera.target.y, self.camera.target.z]) },
                     "fov_deg": self.settings.camera.fov.to_degrees(),
                 });
                 let _ = reply_tx.send(Ok(ViewerResponse::CameraMutated {
@@ -3102,6 +3284,12 @@ impl App {
                 depth,
                 limit,
             } => {
+                if self.world.rlva.has("showinv") {
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                        "RLVa @showinv prevents accessing inventory".into(),
+                    )));
+                    return;
+                }
                 // a UUID, "/" for the root, or a path resolved name by name: an
                 // unknown path is an error, never the root in its place
                 let wanted = folder_id_or_path.trim();
@@ -3135,6 +3323,12 @@ impl App {
                 worn_only,
                 limit,
             } => {
+                if self.world.rlva.has("showinv") {
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                        "RLVa @showinv prevents accessing inventory".into(),
+                    )));
+                    return;
+                }
                 let folder_uuid = match folder_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(s) => match Uuid::parse_str(s) {
                         Ok(id) => Some(id),
@@ -3149,6 +3343,12 @@ impl App {
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::AppearanceGetWorn => {
+                if self.world.rlva.has("showinv") {
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                        "RLVa @showinv prevents accessing inventory".into(),
+                    )));
+                    return;
+                }
                 let worn = self.collect_worn_appearance();
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
                     "cof_ready": self.world.outfit.is_done() && self.appearance_ui.pending.is_none(),
@@ -4359,6 +4559,20 @@ impl App {
         renderer: Option<&Renderer>,
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
+        let now = Instant::now();
+        let blindfolded = self.world.rlva.second_camera_blocked()
+            || self.world.rlva.has("setsphere")
+            || self.world.rlva.has("setoverlay")
+            || self.world.rlva.has("setcam_textures")
+            || self.world.rlva.has("camtextures")
+            || !self.world.rlva_overlay_frames(now).is_empty()
+            || !self.world.rlva_sphere_frames(self.camera.position, now).is_empty();
+        if blindfolded {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "RLVa vision restriction blocks DepthApprox capture".into(),
+            )));
+            return;
+        }
         let Some(slot) = DepthCaptureSlot::try_acquire() else {
             let _ = reply_tx.send(Err(McpError::RateLimited {
                 category: "viewport_capture".into(),
@@ -4367,6 +4581,7 @@ impl App {
             }));
             return;
         };
+        let hide_loc = self.world.rlva.has("showloc");
         let w = width.clamp(32, 1024);
         let h = height.clamp(32, 1024);
         let (win_w, win_h) = renderer.map_or((1280, 720), |r| r.size());
@@ -4447,8 +4662,8 @@ impl App {
                 rgba_bytes: rgba,
                 near_clip: near,
                 far_clip: far,
-                camera_position: [cam_pos.x, cam_pos.y, cam_pos.z],
-                camera_focus: [cam_target.x, cam_target.y, cam_target.z],
+                camera_position: if hide_loc { [0.0, 0.0, 0.0] } else { [cam_pos.x, cam_pos.y, cam_pos.z] },
+                camera_focus: if hide_loc { [0.0, 0.0, 0.0] } else { [cam_target.x, cam_target.y, cam_target.z] },
                 in_demo_mode,
             };
             let _ = reply_tx.send(Ok(ViewerResponse::FrameCaptured(frame)));
@@ -6440,13 +6655,14 @@ impl App {
                 let local = choice == crate::imports::Choice::Local;
                 self.imports.open(choice);
                 self.imports.open = true;
-                if !self.imports.load_paths(
+                if !self.imports.load_paths_confined(
                     &self.scene.jobs,
                     &self.egui_ctx,
                     self.settings.imports.texture(),
                     choice,
                     local,
                     path_bufs,
+                    aurora_mcp::asset_inspect::collect_allowed_roots(),
                 ) {
                     return Err(McpError::Internal(
                         "importer is busy with another file load or dialog; retry shortly".into(),
@@ -6597,6 +6813,12 @@ impl App {
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
         renderer: Option<&mut Renderer>,
     ) {
+        if self.world.rlva.has("showinv") {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "RLVa @showinv prevents accessing inventory".into(),
+            )));
+            return;
+        }
         let Some(handle) = self.world.main_region else {
             let _ = reply_tx.send(Err(McpError::NotInWorld));
             return;
@@ -7054,16 +7276,50 @@ impl App {
 
     // ---- Phase 6: Suite 2 — Remaining 13 Legacy Viewer MCP Tools (43/43 Parity) ----
 
+    fn mcp_upload_prices(&self) -> aurora_net::inventory::upload::Prices {
+        if self.demo {
+            aurora_net::inventory::upload::Prices {
+                texture: Some(10),
+                large_texture: Some(40),
+                sound: Some(10),
+                animation: Some(10),
+            }
+        } else {
+            self.world
+                .login
+                .as_ref()
+                .map(|l| aurora_net::inventory::upload::Prices::from_login(&l.raw))
+                .unwrap_or_default()
+        }
+        .with_fallback(self.world.upload_cost)
+    }
+
     fn handle_mcp_mesh_upload_status(&self) -> Result<ViewerResponse, McpError> {
         const LEVEL_NAMES: [&str; 4] = ["lowest", "low", "medium", "high"];
+        let prices = self.mcp_upload_prices();
+        let total_cost = self.imports.total(&prices).map(i64::from);
         let mut entries_json = Vec::new();
         for entry in &self.imports.entries {
+            let entry_cost: Option<i64> = if entry.local {
+                Some(0)
+            } else {
+                match &entry.source {
+                    Some(crate::imports::Source::Mesh(draft)) => draft.quote.as_ref().map(|q| i64::from(q.cost)),
+                    Some(crate::imports::Source::Texture(_) | crate::imports::Source::Stored(_, _)) => {
+                        prices.texture.map(i64::from)
+                    }
+                    Some(crate::imports::Source::Sound(_)) => prices.sound.map(i64::from),
+                    Some(crate::imports::Source::Animation { .. }) => prices.animation.map(i64::from),
+                    _ => None,
+                }
+            };
             let mut item = json!({
                 "id": entry.id.to_string(),
                 "name": entry.name,
                 "path": entry.path.display().to_string(),
                 "local": entry.local,
                 "selected": entry.selected,
+                "upload_cost_l$": entry_cost,
                 "status": format!("{:?}", entry.status),
                 "error": match &entry.status {
                     crate::imports::Status::Error(e) => Some(e.as_str()),
@@ -7146,6 +7402,7 @@ impl App {
             "busy": self.imports.busy(),
             "choice": format!("{:?}", self.imports.choice),
             "pending_files": self.imports.pending_files.is_some(),
+            "total_upload_cost_l$": total_cost,
             "entries_count": entries_json.len(),
             "entries": entries_json,
         })))
@@ -7176,13 +7433,14 @@ impl App {
         let choice = self.imports.choice;
         let local = choice == crate::imports::Choice::Local;
         self.imports.open = true;
-        if !self.imports.load_paths(
+        if !self.imports.load_paths_confined(
             &self.scene.jobs,
             &self.egui_ctx,
             self.settings.imports.texture(),
             choice,
             local,
             vec![path.clone()],
+            aurora_mcp::asset_inspect::collect_allowed_roots(),
         ) {
             return Err(McpError::Internal(
                 "importer is busy with another file load or dialog; retry shortly".into(),
@@ -7576,6 +7834,12 @@ impl App {
             let _ = reply_tx.send(Err(McpError::NotInWorld));
             return;
         };
+        if self.world.rlva_drops_picks() {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "RLVa restricts interacting with world objects".into(),
+            )));
+            return;
+        }
         let (idx, _) = match self.resolve_prim_by_local_id(local_id) {
             Ok(v) => v,
             Err(e) => {
@@ -7584,7 +7848,9 @@ impl App {
             }
         };
         let obj = self.world.objects.get(idx).unwrap();
-        let pos = obj.position;
+        let pos = crate::build::replace::region_transform(&self.world, idx)
+            .map(|(p, _)| p)
+            .unwrap_or(obj.position);
         let surface = aurora_net::TouchSurface {
             uv: Vec3::new(uv[0], uv[1], 0.0),
             st: Vec3::new(st[0], st[1], 0.0),
@@ -7681,6 +7947,11 @@ impl App {
         }
         if let Some(lid) = object_local_id {
             let (idx, _) = self.resolve_prim_by_local_id(lid)?;
+            if self.world.rlva_locked_attachment(idx) {
+                return Err(McpError::PermissionDenied(
+                    "RLVa prevents inspecting locked attachment contents".into(),
+                ));
+            }
             let obj_uuid = self.world.objects.get(idx).unwrap().full_id;
             let Some(meta) = self.task_notecard_item(obj_uuid, item_id) else {
                 return Err(McpError::InvalidParams(format!(
@@ -7722,6 +7993,9 @@ impl App {
             };
         }
 
+        if self.world.rlva.has("showinv") {
+            return Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into()));
+        }
         let Some(item) = self.world.inventory.items.get(&item_id) else {
             return Err(McpError::InvalidParams(format!("Inventory notecard {item_id} not found")));
         };
@@ -7794,6 +8068,18 @@ impl App {
         body: &str,
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
+        if self.world.rlva.has("viewnote") {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "RLVa @viewnote prevents editing notecards".into(),
+            )));
+            return;
+        }
+        if object_local_id.is_none() && self.world.rlva.has("showinv") {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "RLVa @showinv prevents accessing inventory".into(),
+            )));
+            return;
+        }
         let encoded = match aurora_net::inventory::notecard::Notecard::default().encode(body) {
             Ok(data) => data,
             Err(err) => {
@@ -7824,6 +8110,12 @@ impl App {
             };
             if let Err(e) = self.check_object_modify_permission(idx) {
                 let _ = reply_tx.send(Err(e));
+                return;
+            }
+            if self.world.rlva_contents_locked(idx) || self.world.rlva_locked_attachment(idx) {
+                let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                    "RLVa locks this object's contents against edits".into(),
+                )));
                 return;
             }
             let obj_uuid = self.world.objects.get(idx).unwrap().full_id;
@@ -7864,6 +8156,23 @@ impl App {
                 return;
             }
 
+            let probe_notecard = aurora_net::inventory::InvItem {
+                name: note_name.clone(),
+                asset_type: 7,
+                inv_type: 7,
+                creator: self.world.agent_id,
+                owner: self.world.agent_id,
+                base_mask: 0x7FFF_FFFF,
+                owner_mask: 0x7FFF_FFFF,
+                next_owner_mask: 0x7FFF_FFFF,
+                ..Default::default()
+            };
+            if let Err(reason) = crate::build::contents_drop::accepts(&self.world, idx, &probe_notecard) {
+                let _ = reply_tx.send(Err(McpError::PermissionDenied(format!(
+                    "Target object does not accept dropped notecards ({reason})"
+                ))));
+                return;
+            }
             let parent = match self.resolve_notecard_parent_folder(folder_id) {
                 Ok(p) => p,
                 Err(e) => {
@@ -8617,9 +8926,10 @@ impl App {
         };
         let (is_estate_manager, _, is_parcel_owner, _, can_build, can_run_scripts) =
             self.mcp_parcel_rights(p.owner_id, p.group_id, p.flags);
+        let hide_loc = self.world.rlva.has("showloc");
         json!({
-            "local_id": p.local_id,
-            "name": p.name,
+            "local_id": if hide_loc { Value::Null } else { json!(p.local_id) },
+            "name": if hide_loc { self.world.rlva_parcel_label() } else { p.name.clone() },
             "can_build": can_build,
             "can_run_scripts": can_run_scripts,
             "can_manage_parcel": is_estate_manager || is_parcel_owner,
@@ -8642,14 +8952,19 @@ impl App {
         let (is_estate_manager, is_region_owner, is_parcel_owner, is_parcel_group_member, can_build, can_run_scripts) =
             self.mcp_parcel_rights(p.owner_id, p.group_id, p.flags);
 
-        let ground_height_at_avatar = self.world.ground_height(self.world.agent.position);
+        let hide_loc = self.world.rlva.has("showloc");
+        let ground_height_at_avatar = if hide_loc {
+            None
+        } else {
+            self.world.ground_height(self.world.agent.position)
+        };
 
         Ok(ViewerResponse::Json(json!({
-            "local_id": p.local_id,
-            "name": p.name,
-            "description": p.desc,
-            "owner_id": p.owner_id.to_string(),
-            "group_id": p.group_id.to_string(),
+            "local_id": if hide_loc { Value::Null } else { json!(p.local_id) },
+            "name": if hide_loc { self.world.rlva_parcel_label() } else { p.name.clone() },
+            "description": if hide_loc { String::new() } else { p.desc.clone() },
+            "owner_id": if hide_loc { Value::Null } else { json!(p.owner_id.to_string()) },
+            "group_id": if hide_loc { Value::Null } else { json!(p.group_id.to_string()) },
             "is_group_owned": p.is_group_owned,
             "is_parcel_owner": is_parcel_owner,
             "is_parcel_group_member": is_parcel_group_member,
@@ -8677,9 +8992,9 @@ impl App {
             "landing_type": p.landing_type,
             "landing_type_name": landing_type_name(p.landing_type),
             "see_avatars": p.see_avatars,
-            "user_location": [p.user_location.x, p.user_location.y, p.user_location.z],
-            "aabb_min": [p.aabb_min.x, p.aabb_min.y, p.aabb_min.z],
-            "aabb_max": [p.aabb_max.x, p.aabb_max.y, p.aabb_max.z],
+            "user_location": if hide_loc { Value::Null } else { json!([p.user_location.x, p.user_location.y, p.user_location.z]) },
+            "aabb_min": if hide_loc { Value::Null } else { json!([p.aabb_min.x, p.aabb_min.y, p.aabb_min.z]) },
+            "aabb_max": if hide_loc { Value::Null } else { json!([p.aabb_max.x, p.aabb_max.y, p.aabb_max.z]) },
         })))
     }
 
@@ -8892,7 +9207,7 @@ impl App {
         })))
     }
 
-    fn check_and_record_economy_spend(&mut self, amount: i32) -> Result<i32, McpError> {
+    pub(super) fn check_and_record_economy_spend(&mut self, amount: i32) -> Result<i32, McpError> {
         if amount <= 0 {
             return Err(McpError::InvalidParams("amount must be greater than 0".into()));
         }
@@ -9051,17 +9366,21 @@ impl App {
             if filter_online && !friend.online {
                 continue;
             }
-            let name = self
-                .world
-                .social
-                .names
-                .get(&friend.id)
-                .cloned()
-                .or_else(|| self.world.social.avatar_names.complete(&friend.id))
-                .unwrap_or_else(|| friend.id.to_string());
+            let can_name = self.world.rlva_can_name(friend.id);
+            let name = if can_name {
+                self.world
+                    .social
+                    .names
+                    .get(&friend.id)
+                    .cloned()
+                    .or_else(|| self.world.social.avatar_names.complete(&friend.id))
+                    .unwrap_or_else(|| friend.id.to_string())
+            } else {
+                self.world.rlva_name_unless_hidden(friend.id)
+            };
 
             friends_vec.push(json!({
-                "avatar_uuid": friend.id.to_string(),
+                "avatar_uuid": if can_name { friend.id.to_string() } else { Uuid::nil().to_string() },
                 "name": name,
                 "online": friend.online,
                 "rights_given": friend.rights_given,
@@ -9283,24 +9602,34 @@ impl App {
     }
 
     fn handle_mcp_voice_participants_list(&self) -> Result<ViewerResponse, McpError> {
+        if self.world.rlva.has("shownearby") {
+            return Err(McpError::PermissionDenied(
+                "RLVa @shownearby prevents listing nearby voice participants".into(),
+            ));
+        }
         let participants = self.voice.participants();
         let mut list = Vec::new();
 
         for p in participants {
-            let name = self
-                .world
-                .social
-                .names
-                .get(&p.agent_id)
-                .cloned()
-                .or_else(|| self.world.social.avatar_names.complete(&p.agent_id))
-                .unwrap_or_else(|| p.agent_id.to_string());
+            let is_self = p.agent_id == self.world.agent_id;
+            let can_name = is_self || self.world.rlva_can_name(p.agent_id);
+            let name = if can_name {
+                self.world
+                    .social
+                    .names
+                    .get(&p.agent_id)
+                    .cloned()
+                    .or_else(|| self.world.social.avatar_names.complete(&p.agent_id))
+                    .unwrap_or_else(|| p.agent_id.to_string())
+            } else {
+                self.world.rlva_name_unless_hidden(p.agent_id)
+            };
 
             let user_volume = self.world.calls.volume(&p.agent_id);
             let user_muted = self.voice.is_muted(&p.agent_id);
 
             list.push(json!({
-                "avatar_uuid": p.agent_id.to_string(),
+                "avatar_uuid": if can_name { p.agent_id.to_string() } else { Uuid::nil().to_string() },
                 "name": name,
                 "speaking": p.speaking,
                 "level": p.level,

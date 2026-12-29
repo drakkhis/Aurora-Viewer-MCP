@@ -3875,6 +3875,10 @@ LUT_3D_SIZE {n}
     pub(super) fn photo_free_camera(&mut self) {
         let flying = self.camera.free().is_some();
         if self.camera.free_for_agent() {
+            if self.world.rlva.camera_view_held() {
+                self.camera.end_free(&self.settings.camera);
+                self.camera.release_fixed_view();
+            }
             // an agent's shot (MCP camera): not this window's to end
             return;
         }

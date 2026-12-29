@@ -113,6 +113,12 @@ impl App {
 
     /// inventory_delete: to the Trash (never purged), read back.
     pub(super) fn start_mcp_inventory_delete(&mut self, item_ids: Vec<Uuid>, reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>) {
+        if self.world.rlva.has("showinv") {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "RLVa @showinv prevents accessing inventory".into(),
+            )));
+            return;
+        }
         let inv = &self.world.inventory;
         if item_ids.is_empty() {
             let _ = reply_tx.send(Err(McpError::InvalidParams("give item_ids".into())));
@@ -221,6 +227,12 @@ impl App {
         timeout_ms: u64,
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
+        if self.world.rlva.has("showinv") {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "RLVa @showinv prevents accessing inventory".into(),
+            )));
+            return;
+        }
         let parent = match self.resolve_target_folder(parent_id, parent_path.as_deref()) {
             Ok(id) => id,
             Err(e) => {
@@ -293,6 +305,12 @@ impl App {
         timeout_ms: u64,
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
+        if self.world.rlva.has("showinv") {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "RLVa @showinv prevents accessing inventory".into(),
+            )));
+            return;
+        }
         if let Some(id) = ids.iter().find(|id| self.mcp_bridge.is_inventory_item_reserved(id)) {
             let _ = reply_tx.send(Err(McpError::PermissionDenied(format!(
                 "item {id} is reserved by an in-flight task_item_add replacement"
@@ -372,6 +390,12 @@ impl App {
         timeout_ms: u64,
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
+        if self.world.rlva.has("showinv") {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "RLVa @showinv prevents accessing inventory".into(),
+            )));
+            return;
+        }
         if self.mcp_bridge.is_inventory_item_reserved(&id) {
             let _ = reply_tx.send(Err(McpError::PermissionDenied(format!(
                 "item {id} is reserved by an in-flight task_item_add replacement"
@@ -456,6 +480,9 @@ impl App {
         target_folder_path: Option<String>,
         as_links: bool,
     ) -> Result<ViewerResponse, McpError> {
+        if self.world.rlva.has("showinv") {
+            return Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into()));
+        }
         if let Some(id) = ids.iter().find(|id| self.mcp_bridge.is_inventory_item_reserved(id)) {
             return Err(McpError::PermissionDenied(format!(
                 "item {id} is reserved by an in-flight task_item_add replacement"
