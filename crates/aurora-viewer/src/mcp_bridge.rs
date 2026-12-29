@@ -64,6 +64,49 @@ fn script_source_fingerprint(source_code: &str) -> (usize, String) {
     (source_code.len(), sha256)
 }
 
+/// Iterative glob matcher supporting `*` (0+ chars) and `?` (1 char).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn check_finite_f32(v: f32, field: &str) -> Result<(), McpError> {
+    if !v.is_finite() {
+        return Err(McpError::InvalidParams(format!("'{field}' must be a finite number")));
+    }
+    Ok(())
+}
+
+fn check_finite_arr<const N: usize>(arr: [f32; N], field: &str) -> Result<(), McpError> {
+    if !arr.iter().all(|c| c.is_finite()) {
+        return Err(McpError::InvalidParams(format!("'{field}' must contain only finite numbers")));
+    }
+    Ok(())
+}
+
 fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     let n = needle_lower.as_bytes();
     if n.is_empty() {
@@ -122,6 +165,7 @@ impl CofMutationQueue {
 
 /// Pending object rez transaction awaiting simulator `ObjectUpdate` confirmation.
 pub struct PendingRezTransaction {
+    pub region: aurora_net::RegionHandle,
     pub expected_pos: [f32; 3],
     pub name: Option<String>,
     pub known_local_ids: HashSet<u32>,
@@ -194,18 +238,20 @@ impl Drop for DepthCaptureSlot {
 #[derive(Default)]
 pub struct BuildTransactionManager {
     pub pending_rez: VecDeque<PendingRezTransaction>,
-    pub claimed_local_ids: HashSet<u32>,
+    pub claimed_local_ids: HashSet<(aurora_net::RegionHandle, u32)>,
 }
 
 impl BuildTransactionManager {
     pub fn register_rez(
         &mut self,
+        region: aurora_net::RegionHandle,
         expected_pos: [f32; 3],
         name: Option<String>,
         known_local_ids: HashSet<u32>,
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
         self.pending_rez.push_back(PendingRezTransaction {
+            region,
             expected_pos,
             name,
             known_local_ids,
@@ -214,18 +260,20 @@ impl BuildTransactionManager {
         });
     }
 
-    /// Checks whether a candidate object matches the oldest pending rez within `0.5m`.
+    /// Checks whether a candidate object matches the oldest pending rez within `0.5m`
+    /// in the same region.
     pub fn try_match_candidate(
         &mut self,
+        region: aurora_net::RegionHandle,
         local_id: u32,
         object_uuid: Uuid,
         pos: [f32; 3],
     ) -> Option<(Option<String>, oneshot::Sender<Result<ViewerResponse, McpError>>)> {
-        if self.claimed_local_ids.contains(&local_id) {
+        if self.claimed_local_ids.contains(&(region, local_id)) {
             return None;
         }
         let idx = self.pending_rez.iter().position(|tx| {
-            if tx.known_local_ids.contains(&local_id) {
+            if tx.region != region || tx.known_local_ids.contains(&local_id) {
                 return false;
             }
             let dx = tx.expected_pos[0] - pos[0];
@@ -236,7 +284,7 @@ impl BuildTransactionManager {
             xy_dist <= 0.5 && dz <= 2.5
         })?;
         let tx = self.pending_rez.remove(idx)?;
-        self.claimed_local_ids.insert(local_id);
+        self.claimed_local_ids.insert((region, local_id));
         if self.pending_rez.is_empty() {
             self.claimed_local_ids.clear();
         }
@@ -250,6 +298,7 @@ struct PendingCapture {
     include_ui: bool,
     include_hud: bool,
     dispatched_to_renderer: bool,
+    dispatched_at: Option<Instant>,
     reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
@@ -287,6 +336,7 @@ struct PendingScriptCompile {
 
 /// radar_scan_objects waiting for the names of objects in range.
 struct PendingRadar {
+    region: Option<aurora_net::RegionHandle>,
     max_radius_m: f32,
     root_only: bool,
     name_filter: Option<String>,
@@ -471,12 +521,23 @@ struct McpWalk {
 }
 
 /// Main-thread state for the Model Context Protocol (MCP) bridge.
+/// Cursors of RLVa-filtered world chat, script-debug, and IM queues captured
+/// right before `World::apply_received` so MCP publishes only accepted lines.
+pub(super) struct McpWorldEventSnap {
+    chat_end: u64,
+    script_pushed: u64,
+    im_ends: Vec<(Uuid, u64)>,
+}
+
 #[derive(Default)]
 pub struct McpBridge {
     /// The MCP camera holds the free camera (`set_free_view`) with this slot id:
     /// release and the lease's rollback end only this matching slot rather than
     /// a newer user-owned or agent-owned free camera.
     camera_free_slot: Option<u64>,
+    /// Last observed active lease id so even rollback-free lease releases or
+    /// inter-frame handoffs trigger `mcp_on_lease_ended`.
+    last_active_lease_id: Option<String>,
     /// MCP microphone transmission intent bound to the lease that started it,
     /// kept separate from pointer-held `mic_button_held` and human toggle
     /// `mic_on`, and cleared immediately when the lease ends or is taken back.
@@ -508,6 +569,10 @@ pub struct McpBridge {
     pub(crate) early_copied_folders: HashMap<Uuid, Result<Uuid, String>>,
     pub(crate) mcp_owned_notecard_requests: HashSet<Uuid>,
     pub(crate) early_notecard_saves: HashMap<Uuid, Result<Uuid, String>>,
+    /// Incoming agent-inventory items reserved across an async `replace: true`
+    /// task-contents replacement so concurrent MCP/UI operations cannot consume
+    /// a no-copy item after the original has been removed.
+    pub(crate) reserved_inventory_items: HashSet<Uuid>,
     pending_takes: VecDeque<PendingTake>,
     claimed_take_item_ids: HashSet<Uuid>,
     pending_saves: VecDeque<PendingSaveToContents>,
@@ -609,6 +674,10 @@ impl McpBridge {
         !self.pending_captures.is_empty()
     }
 
+    pub(crate) fn is_inventory_item_reserved(&self, id: &Uuid) -> bool {
+        self.reserved_inventory_items.contains(id)
+    }
+
     #[inline]
     pub(super) fn mcp_capture_in_flight(&self) -> bool {
         self.pending_captures.front().is_some_and(|p| p.dispatched_to_renderer)
@@ -636,15 +705,26 @@ impl McpBridge {
         let queue: Option<(&'static str, usize)> = match req {
             ViewerRequest::ViewportCapture { .. } => Some(("viewport_capture", self.pending_captures.len())),
             ViewerRequest::RadarScanObjects { .. } => Some(("radar_scan_objects", self.pending_radar.len())),
+            ViewerRequest::AppearanceMutate { .. } => Some(("appearance_mutate", self.cof_queue.pending_len())),
             ViewerRequest::LslInspectObjectScripts { .. } => Some(("lsl_inspect_object_scripts", self.pending_script_inspects.len())),
             ViewerRequest::LslReadScript { .. } => Some(("lsl_read_script", self.pending_script_reads.len())),
             ViewerRequest::LslWriteAndCompile { .. } => Some((
                 "lsl_write_and_compile",
+                self.pending_script_creations
+                    .len()
+                    .max(self.pending_script_compiles.len())
+                    .max(self.pending_contents.len()),
+            )),
+            ViewerRequest::PrimSetParticles { .. } => Some((
+                "prim_set_particles",
                 self.pending_script_creations.len().max(self.pending_script_compiles.len()),
             )),
             ViewerRequest::NotecardWrite { .. } => Some((
                 "notecard_write",
-                self.pending_notecard_creates.len().max(self.pending_notecard_drops.len()),
+                self.pending_notecard_creates
+                    .len()
+                    .max(self.pending_notecard_saves.len())
+                    .max(self.pending_notecard_drops.len()),
             )),
             ViewerRequest::ObjectContents { .. }
             | ViewerRequest::ObjectCopyContents { .. }
@@ -667,7 +747,9 @@ impl McpBridge {
             ViewerRequest::InventoryCreateFolder { .. } => Some(("inventory_create_folder", self.pending_folder_creates.len())),
             ViewerRequest::InventoryMove { .. } => Some(("inventory_move", self.pending_inv_moves.len())),
             ViewerRequest::InventoryRename { .. } => Some(("inventory_rename", self.pending_inv_renames.len())),
-            ViewerRequest::PrimRezNew { .. } => Some(("prim_rez_new", self.build_tx_mgr.pending_rez.len())),
+            ViewerRequest::PrimRezNew { .. } | ViewerRequest::InventoryRezObject { .. } => {
+                Some(("prim_rez_new", self.build_tx_mgr.pending_rez.len()))
+            }
             ViewerRequest::ObjectTouch { .. } => Some(("object_touch", self.pending_object_releases.len())),
             ViewerRequest::PrimSetPhysicsProperties { .. } => Some(("prim_set_physics_properties", self.pending_physics_edits.len())),
             _ => None,
@@ -777,10 +859,18 @@ impl App {
     }
 
     fn build_mcp_status_snapshot(&self, renderer: Option<&Renderer>) -> Value {
-        let region_name = if self.in_world() {
-            self.world.region_name()
-        } else {
+        let hide_loc = self.world.rlva.has("showloc");
+        let region_name = if !self.in_world() {
             "Offline".to_string()
+        } else if hide_loc {
+            self.world.rlva_region_label()
+        } else {
+            self.world.region_name()
+        };
+        let parcel_name = if hide_loc {
+            self.world.rlva_parcel_label()
+        } else {
+            self.world.parcel_name.clone()
         };
         let region_info = self
             .world
@@ -790,8 +880,9 @@ impl App {
         let is_estate_manager =
             region_info.is_some_and(|i| i.is_estate_manager || i.owner == self.world.agent_id) || self.world.god_level > 0;
         let is_region_owner = region_info.is_some_and(|i| i.owner == self.world.agent_id);
-        let region_owner_id = region_info.map(|i| i.owner.to_string());
+        let region_owner_id = if hide_loc { None } else { region_info.map(|i| i.owner.to_string()) };
         let pos = self.world.agent.position;
+        let pos_json = if hide_loc { Value::Null } else { json!([pos.x, pos.y, pos.z]) };
         let rot = self.world.agent.body_rotation();
         let vel = self.world.agent.velocity;
         let (w, h) = renderer.map_or((0, 0), |r| r.size());
@@ -819,8 +910,8 @@ impl App {
             "is_region_owner": is_region_owner,
             "region_owner_id": region_owner_id,
             "can_manage_estate": is_estate_manager,
-            "parcel_name": self.world.parcel_name,
-            "position": [pos.x, pos.y, pos.z],
+            "parcel_name": parcel_name,
+            "position": pos_json,
             "rotation_quat": [rot.x, rot.y, rot.z, rot.w],
             "velocity": [vel.x, vel.y, vel.z],
             "flying": self.world.agent.flying,
@@ -836,42 +927,125 @@ impl App {
         })
     }
 
+    /// Snapshot of post-RLVa chat/IM/script-debug cursors taken right before
+    /// `World::apply_received` so MCP only publishes lines accepted by RLVa.
+    pub(super) fn mcp_snapshot_world_event_cursors(&self) -> Option<McpWorldEventSnap> {
+        if !self.mcp_bridge.is_active() {
+            return None;
+        }
+        Some(McpWorldEventSnap {
+            chat_end: self.world.chat_clock.first + self.world.chat.len() as u64,
+            script_pushed: self.world.script_debug.pushed,
+            im_ends: self
+                .world
+                .social
+                .ims
+                .iter()
+                .map(|s| (s.other, s.clock.first + s.lines.len() as u64))
+                .collect(),
+        })
+    }
+
+    /// Publishes MCP chat, script-debug, and IM events from lines accepted into
+    /// `World` after RLVa filtering (`World::apply_received`).
+    pub(super) fn mcp_observe_world_applied(&mut self, before: McpWorldEventSnap) {
+        if !self.mcp_bridge.is_active() {
+            return;
+        }
+        // 1. Accepted local/object/system chat lines.
+        let chat_first = self.world.chat_clock.first;
+        let chat_end = chat_first + self.world.chat.len() as u64;
+        if chat_end > before.chat_end {
+            let skip = before.chat_end.saturating_sub(chat_first) as usize;
+            for line in self.world.chat.iter().skip(skip) {
+                if line.origin != crate::world::Origin::Live || line.blocked {
+                    continue;
+                }
+                let source_id = if line.anonymous() { Uuid::nil() } else { line.source };
+                self.mcp_bridge.push_event(
+                    "chat",
+                    "ChatFromSimulator",
+                    json!({
+                        "from_name": line.from,
+                        "source_id": source_id.to_string(),
+                        "kind": format!("{:?}", line.kind),
+                        "message": line.text,
+                    }),
+                );
+            }
+        }
+
+        // 2. Accepted script-debug lines (owner-only, post-filter).
+        let new_scripts = self.world.script_debug.pushed.wrapping_sub(before.script_pushed) as usize;
+        if new_scripts > 0 {
+            let take = new_scripts.min(self.world.script_debug.lines.len());
+            let skip = self.world.script_debug.lines.len().saturating_sub(take);
+            for line in self.world.script_debug.lines.iter().skip(skip) {
+                if line.origin != crate::world::Origin::Live || line.blocked {
+                    continue;
+                }
+                self.mcp_bridge.push_event(
+                    "script",
+                    "ScriptError",
+                    json!({
+                        "from_name": line.from,
+                        "source_id": line.source.to_string(),
+                        "kind": format!("{:?}", line.kind),
+                        "message": line.text,
+                    }),
+                );
+            }
+        }
+
+        // 3. Accepted IM / conference / group chat lines.
+        for sess in &self.world.social.ims {
+            let prev_end = before.im_ends.iter().find(|(id, _)| *id == sess.other).map_or(0, |(_, end)| *end);
+            let cur_first = sess.clock.first;
+            let cur_end = cur_first + sess.lines.len() as u64;
+            if cur_end <= prev_end {
+                continue;
+            }
+            let skip = prev_end.saturating_sub(cur_first) as usize;
+            let is_group = self.world.groups.is_member(&sess.other) || self.world.groups.sessions.contains_key(&sess.other);
+            for line in sess.lines.iter().skip(skip) {
+                if line.origin != crate::world::Origin::Live || line.blocked {
+                    continue;
+                }
+                let hide_sender = !is_group && line.source != self.world.agent_id && !self.world.rlva_can_name(line.source);
+                let from_id = if hide_sender { Uuid::nil() } else { line.source };
+                let from_name = if hide_sender {
+                    self.world.rlva_name_unless_hidden(line.source)
+                } else {
+                    line.from.clone()
+                };
+                let session_id = if !is_group && !self.world.rlva_can_name(sess.other) {
+                    Uuid::nil()
+                } else {
+                    sess.other
+                };
+                self.mcp_bridge.push_event(
+                    "im",
+                    "InstantMessage",
+                    json!({
+                        "from_agent_id": from_id.to_string(),
+                        "from_name": from_name,
+                        "message": line.text,
+                        "session_id": session_id.to_string(),
+                    }),
+                );
+            }
+        }
+    }
+
     /// Observes incoming `NetEvent`s for MCP script reads/compiles and event subscriptions.
     pub(super) fn mcp_observe_event(&mut self, ev: &NetEvent) {
         if !self.mcp_bridge.is_active() {
             return;
         }
         match ev {
-            NetEvent::Chat(msg) => {
-                let chat_payload = json!({
-                    "from_name": msg.from_name,
-                    "source_id": msg.source_id.to_string(),
-                    "owner_id": msg.owner_id.to_string(),
-                    "chat_type": format!("{:?}", msg.chat_type),
-                    "source_type": format!("{:?}", msg.source_type),
-                    "message": msg.message,
-                    "position": [msg.position.x, msg.position.y, msg.position.z],
-                });
-                if msg.chat_type == aurora_net::ChatType::Debug {
-                    self.mcp_bridge.push_event("chat", "ChatFromSimulator", chat_payload.clone());
-                    self.mcp_bridge.push_event("script", "ScriptError", chat_payload);
-                } else {
-                    self.mcp_bridge.push_event("chat", "ChatFromSimulator", chat_payload);
-                }
-            }
-            NetEvent::InstantMessage(im) => {
-                self.mcp_bridge.push_event(
-                    "im",
-                    "InstantMessage",
-                    json!({
-                        "from_agent_id": im.from_agent_id.to_string(),
-                        "from_name": im.from_name,
-                        "message": im.message,
-                        "dialog": im.dialog,
-                        "session_id": im.session_id.to_string(),
-                    }),
-                );
-            }
+            // Chat and InstantMessage events are published after RLVa-filtered
+            // `World::apply_received` via `mcp_observe_world_applied`.
+            NetEvent::Chat(_) | NetEvent::InstantMessage(_) => {}
             NetEvent::TeleportStarted { flags } => {
                 self.mcp_bridge.push_event(
                     "teleport",
@@ -880,40 +1054,52 @@ impl App {
                 );
             }
             NetEvent::TeleportProgress { message, flags } => {
+                let hide_loc = self.world.rlva.has("showloc");
+                let msg = if hide_loc {
+                    self.world.rlva_filter_text(message).into_owned()
+                } else {
+                    message.clone()
+                };
                 self.mcp_bridge
-                    .push_event("teleport", "TeleportProgress", json!({ "message": message, "flags": flags }));
+                    .push_event("teleport", "TeleportProgress", json!({ "message": msg, "flags": flags }));
             }
             NetEvent::AgentMovementComplete { handle, position, .. } => {
-                let region_name = self
-                    .world
-                    .regions
-                    .get(handle)
-                    .and_then(|r| r.info.as_ref())
-                    .map(|i| i.name.clone())
-                    .unwrap_or_else(|| self.world.region_name());
+                let hide_loc = self.world.rlva.has("showloc");
+                let region_name = if hide_loc {
+                    self.world.rlva_region_label()
+                } else {
+                    self.world
+                        .regions
+                        .get(handle)
+                        .and_then(|r| r.info.as_ref())
+                        .map(|i| i.name.clone())
+                        .unwrap_or_else(|| self.world.region_name())
+                };
                 let mut payload = json!({
-                    "handle": handle,
+                    "handle": if hide_loc { Value::Null } else { json!(handle) },
                     "region_name": region_name,
-                    "position": [position.x, position.y, position.z],
+                    "position": if hide_loc { Value::Null } else { json!([position.x, position.y, position.z]) },
                 });
                 // Attach op_id only when a real teleport is finishing so incidental
                 // region crossings never satisfy a pending teleport wait.
-                if self.world.teleporting
+                if (self.world.teleporting || self.world.last_arrival_was_teleport)
                     && let Some(op_id) = self.mcp_bridge.active_teleport_op.take()
                 {
                     payload["op_id"] = json!(op_id);
                 }
+                self.world.last_arrival_was_teleport = false;
                 self.mcp_bridge.push_event("teleport", "AgentMovementComplete", payload);
             }
             NetEvent::TeleportFailed { reason, code, region } => {
                 let op_id = self.mcp_bridge.active_teleport_op.take();
+                let hide_loc = self.world.rlva.has("showloc");
                 self.mcp_bridge.push_event(
                     "teleport",
                     "TeleportFailed",
                     json!({
-                        "reason": reason,
+                        "reason": if hide_loc { self.world.rlva_filter_text(reason).into_owned() } else { reason.clone() },
                         "code": code,
-                        "region": region,
+                        "region": if hide_loc { self.world.rlva_region_label() } else { region.clone() },
                         "op_id": op_id,
                     }),
                 );
@@ -933,29 +1119,38 @@ impl App {
             NetEvent::MainRegionChanged { handle } => {
                 self.flush_mcp_object_releases();
                 self.mcp_bridge.clear_session_caches(true);
-                let region_name = self
-                    .world
-                    .regions
-                    .get(handle)
-                    .and_then(|r| r.info.as_ref())
-                    .map(|i| i.name.clone())
-                    .unwrap_or_else(|| self.world.region_name());
+                let hide_loc = self.world.rlva.has("showloc");
+                let region_name = if hide_loc {
+                    self.world.rlva_region_label()
+                } else {
+                    self.world
+                        .regions
+                        .get(handle)
+                        .and_then(|r| r.info.as_ref())
+                        .map(|i| i.name.clone())
+                        .unwrap_or_else(|| self.world.region_name())
+                };
                 self.mcp_bridge.push_event(
                     "region",
                     "MainRegionChanged",
                     json!({
-                        "handle": handle,
+                        "handle": if hide_loc { Value::Null } else { json!(handle) },
                         "region_name": region_name,
                     }),
                 );
             }
             NetEvent::RegionRestart(notice) => {
+                let hide_loc = self.world.rlva.has("showloc");
                 self.mcp_bridge.push_event(
                     "region",
                     "RegionRestart",
                     json!({
                         "seconds": notice.seconds,
-                        "region": notice.region,
+                        "region": if hide_loc {
+                            notice.region.as_ref().map(|_| self.world.rlva_region_label())
+                        } else {
+                            notice.region.clone()
+                        },
                         "opensim": notice.opensim,
                     }),
                 );
@@ -964,8 +1159,7 @@ impl App {
                 self.mcp_bridge.push_event("region", "RegionRestartCancelled", json!({}));
             }
             NetEvent::Disconnected { reason, lost } => {
-                self.flush_mcp_object_releases();
-                self.mcp_bridge.clear_session_caches(false);
+                self.mcp_on_session_ended();
                 self.mcp_bridge.push_event(
                     "region",
                     "Disconnected",
@@ -976,19 +1170,24 @@ impl App {
                 );
             }
             NetEvent::LoggedOut => {
-                self.flush_mcp_object_releases();
-                self.mcp_bridge.clear_session_caches(false);
+                self.mcp_on_session_ended();
                 self.mcp_bridge.push_event("region", "LoggedOut", json!({}));
             }
             NetEvent::Alert { message } => {
-                self.mcp_bridge.push_event("region", "Alert", json!({ "message": message }));
+                let msg = self.world.rlva_filter_text(message).into_owned();
+                self.mcp_bridge.push_event("region", "Alert", json!({ "message": msg }));
             }
             NetEvent::MeanCollisions(list) if !list.is_empty() => {
                 let items: Vec<Value> = list
                     .iter()
                     .map(|c| {
+                        let perp = if self.world.rlva_can_name(c.perp) {
+                            c.perp.to_string()
+                        } else {
+                            Uuid::nil().to_string()
+                        };
                         json!({
-                            "perp": c.perp.to_string(),
+                            "perp": perp,
                             "time": c.time,
                             "magnitude": c.magnitude,
                             "kind": c.kind,
@@ -1163,7 +1362,10 @@ impl App {
                                     )));
                                     return;
                                 };
-                                self.send(NetCommand::Build(drop.command));
+                                if let Err(e) = self.mcp_send(NetCommand::Build(drop.command)) {
+                                    let _ = pending.reply_tx.send(Err(e));
+                                    return;
+                                }
                                 self.build.contents_changed(target.object_uuid);
                                 self.build.request_contents(&self.world, idx, true);
                                 self.flush_build();
@@ -1198,11 +1400,16 @@ impl App {
                 } else if let Some(pending) = self.mcp_bridge.pending_notecard_saves.remove(request) {
                     match result {
                         Ok(inv_item) => {
+                            let confirmed_name = if !inv_item.name.is_empty() {
+                                inv_item.name.clone()
+                            } else {
+                                pending.name.unwrap_or_default()
+                            };
                             let _ = pending.reply_tx.send(Ok(ViewerResponse::Json(json!({
                                 "ok": true,
                                 "created": false,
                                 "item_id": pending.item_id.to_string(),
-                                "name": pending.name.unwrap_or_else(|| inv_item.name.clone()),
+                                "name": confirmed_name,
                                 "bytes": pending.bytes,
                             }))));
                         }
@@ -1279,10 +1486,19 @@ impl App {
         // Automatically expire timed-out leases and restore temporary viewer
         // overrides even when no further MCP requests arrive.
         if let Some(leases) = self.mcp_bridge.server_handle.as_ref().map(|h| h.leases.clone()) {
-            let (_expired, rollbacks) = leases.drain_expired_and_pending_rollbacks();
+            let (expired, rollbacks) = leases.drain_expired_and_pending_rollbacks();
             if !rollbacks.is_empty() {
                 self.mcp_apply_rollbacks(rollbacks);
             }
+            if expired {
+                self.mcp_on_lease_ended();
+                self.mcp_bridge.push_event("lease", "LeaseExpired", json!({}));
+            }
+            let current_lease_id = leases.status().map(|s| s.lease_id);
+            if self.mcp_bridge.last_active_lease_id.is_some() && self.mcp_bridge.last_active_lease_id != current_lease_id {
+                self.mcp_on_lease_ended();
+            }
+            self.mcp_bridge.last_active_lease_id = current_lease_id;
         }
         // Retry any environment rollback previously refused by an active RLVa @setenv lock.
         if !self.world.eep.rlva_locked
@@ -1322,6 +1538,41 @@ impl App {
     }
 
     fn progress_mcp_captures(&mut self, renderer: &mut Renderer) {
+        const CAPTURE_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+        // Drop non-dispatched requests whose caller already gave up.
+        while self
+            .mcp_bridge
+            .pending_captures
+            .front()
+            .is_some_and(|p| !p.dispatched_to_renderer && p.reply_tx.is_closed())
+        {
+            self.mcp_bridge.pending_captures.pop_front();
+        }
+
+        // Evict a dispatched capture whose caller disconnected or that timed out
+        // waiting on the renderer so capture flags never wedge subsequent captures.
+        if let Some(front) = self.mcp_bridge.pending_captures.front()
+            && front.dispatched_to_renderer
+            && (front.reply_tx.is_closed() || front.dispatched_at.is_some_and(|t| t.elapsed() >= CAPTURE_DISPATCH_TIMEOUT))
+            && let Some(evicted) = self.mcp_bridge.pending_captures.pop_front()
+        {
+            renderer.capture_request = false;
+            renderer.capture_scene = false;
+            if !evicted.reply_tx.is_closed() {
+                let _ = evicted.reply_tx.send(Err(McpError::Timeout(5_000)));
+            }
+        }
+
+        if !renderer.can_capture() {
+            while let Some(pending) = self.mcp_bridge.pending_captures.pop_front() {
+                let _ = pending.reply_tx.send(Err(McpError::Internal(
+                    "viewport_capture ColorRgb is unavailable: renderer cannot capture frames".into(),
+                )));
+            }
+            return;
+        }
+
         if renderer.capture_request
             || renderer.capture_scene
             || renderer.captured.is_some()
@@ -1339,6 +1590,7 @@ impl App {
             && !front.dispatched_to_renderer
         {
             front.dispatched_to_renderer = true;
+            front.dispatched_at = Some(Instant::now());
             if front.include_ui {
                 renderer.capture_request = true;
             } else {
@@ -1353,6 +1605,7 @@ impl App {
     pub(super) fn mcp_captures_gpu_lost(&mut self) {
         for pending in &mut self.mcp_bridge.pending_captures {
             pending.dispatched_to_renderer = false;
+            pending.dispatched_at = None;
         }
     }
 
@@ -1412,11 +1665,17 @@ impl App {
                         continue;
                     }
                     let pos = [o.position.x, o.position.y, o.position.z];
-                    if self.mcp_bridge.build_tx_mgr.claimed_local_ids.contains(&o.key.local_id) {
+                    if self
+                        .mcp_bridge
+                        .build_tx_mgr
+                        .claimed_local_ids
+                        .contains(&(o.key.region, o.key.local_id))
+                    {
                         continue;
                     }
                     let near_any = self.mcp_bridge.build_tx_mgr.pending_rez.iter().any(|tx| {
-                        !tx.known_local_ids.contains(&o.key.local_id)
+                        tx.region == o.key.region
+                            && !tx.known_local_ids.contains(&o.key.local_id)
                             && ((tx.expected_pos[0] - pos[0]).hypot(tx.expected_pos[1] - pos[1]) <= 0.5)
                             && (tx.expected_pos[2] - pos[2]).abs() <= 2.5
                     });
@@ -1437,7 +1696,11 @@ impl App {
                             continue;
                         }
                     }
-                    if let Some((name, reply_tx)) = self.mcp_bridge.build_tx_mgr.try_match_candidate(o.key.local_id, o.full_id, pos) {
+                    if let Some((name, reply_tx)) =
+                        self.mcp_bridge
+                            .build_tx_mgr
+                            .try_match_candidate(o.key.region, o.key.local_id, o.full_id, pos)
+                    {
                         matched.push((o.key.local_id, o.full_id, pos, o.key, name, reply_tx));
                         if self.mcp_bridge.build_tx_mgr.pending_rez.is_empty() {
                             break;
@@ -1465,11 +1728,12 @@ impl App {
                             name: assigned_name.clone(),
                         }));
                     }
+                    let hide_loc = self.world.rlva.has("showloc");
                     let rezzed_payload = json!({
                         "local_id": local_id,
                         "uuid": object_uuid.to_string(),
                         "name": assigned_name,
-                        "position": pos,
+                        "position": if hide_loc { Value::Null } else { json!(pos) },
                     });
                     self.mcp_bridge.push_event("script", "ObjectRezzed", rezzed_payload);
                     let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
@@ -1528,6 +1792,15 @@ impl App {
         self.poll_mcp_offers();
         let scans = std::mem::take(&mut self.mcp_bridge.pending_radar);
         for scan in scans {
+            if scan.region != self.world.main_region {
+                let err = if self.world.main_region.is_none() {
+                    McpError::NotInWorld
+                } else {
+                    McpError::Internal("region changed while waiting for radar object names".into())
+                };
+                let _ = scan.reply_tx.send(Err(err));
+                continue;
+            }
             let all_named = scan
                 .missing_uuids
                 .iter()
@@ -1721,27 +1994,12 @@ impl App {
                     creation.wanted_name
                 ))));
             } else if let Some(&item_id) = candidates.first() {
-                self.mcp_bridge.claimed_script_ids.insert(item_id);
                 let request = Uuid::new_v4();
                 let target = ScriptTarget {
                     object: creation.object_uuid,
                     item: item_id,
                 };
-                self.mcp_bridge.pending_script_compiles.insert(
-                    request,
-                    PendingScriptCompile {
-                        local_id: creation.local_id,
-                        object_uuid: creation.object_uuid,
-                        item_id,
-                        script_name: creation.script_name,
-                        source_bytes: creation.source_bytes,
-                        source_sha256: creation.source_sha256,
-                        running: creation.running,
-                        started_at: now,
-                        reply_tx: creation.reply_tx,
-                    },
-                );
-                self.send(NetCommand::SaveScript {
+                if let Err(e) = self.mcp_send(NetCommand::SaveScript {
                     request,
                     target,
                     handle: creation.handle,
@@ -1751,7 +2009,25 @@ impl App {
                         experience: creation.experience,
                     },
                     source: creation.source_code,
-                });
+                }) {
+                    let _ = creation.reply_tx.send(Err(e));
+                } else {
+                    self.mcp_bridge.claimed_script_ids.insert(item_id);
+                    self.mcp_bridge.pending_script_compiles.insert(
+                        request,
+                        PendingScriptCompile {
+                            local_id: creation.local_id,
+                            object_uuid: creation.object_uuid,
+                            item_id,
+                            script_name: creation.script_name,
+                            source_bytes: creation.source_bytes,
+                            source_sha256: creation.source_sha256,
+                            running: creation.running,
+                            started_at: now,
+                            reply_tx: creation.reply_tx,
+                        },
+                    );
+                }
             } else if now.duration_since(creation.started_at) > Duration::from_secs(12) {
                 let _ = creation.reply_tx.send(Err(McpError::Timeout(12000)));
             } else {
@@ -1903,12 +2179,30 @@ impl App {
         self.mcp_bridge.pending_notecard_drops = remaining_notecard_drops;
 
         // 3. Expire timed-out script reads / compiles and notecard creates
-        self.mcp_bridge
+        let expired_script_reads: Vec<Uuid> = self
+            .mcp_bridge
             .pending_script_reads
-            .retain(|_, pending| now.duration_since(pending.started_at) <= Duration::from_secs(20));
-        self.mcp_bridge
+            .iter()
+            .filter(|(_, pending)| now.duration_since(pending.started_at) > Duration::from_secs(20))
+            .map(|(req, _)| *req)
+            .collect();
+        for req in expired_script_reads {
+            if let Some(expired) = self.mcp_bridge.pending_script_reads.remove(&req) {
+                let _ = expired.reply_tx.send(Err(McpError::Timeout(20_000)));
+            }
+        }
+        let expired_script_compiles: Vec<Uuid> = self
+            .mcp_bridge
             .pending_script_compiles
-            .retain(|_, pending| now.duration_since(pending.started_at) <= Duration::from_secs(20));
+            .iter()
+            .filter(|(_, pending)| now.duration_since(pending.started_at) > Duration::from_secs(20))
+            .map(|(req, _)| *req)
+            .collect();
+        for req in expired_script_compiles {
+            if let Some(expired) = self.mcp_bridge.pending_script_compiles.remove(&req) {
+                let _ = expired.reply_tx.send(Err(McpError::Timeout(20_000)));
+            }
+        }
         let expired_notecard_reqs: Vec<Uuid> = self
             .mcp_bridge
             .pending_notecard_creates
@@ -2000,6 +2294,7 @@ impl App {
         // 6. Voice speaker activity, notification prompts/offers, and radar deltas
         if self.mcp_bridge.events.is_some()
             && self.voice.connected
+            && !self.world.rlva.has("shownearby")
             && self
                 .mcp_bridge
                 .last_voice_poll
@@ -2007,16 +2302,18 @@ impl App {
         {
             self.mcp_bridge.last_voice_poll = Some(Instant::now());
             let agent_id = self.world.agent_id;
+            let world = &self.world;
             let bridge = &mut self.mcp_bridge;
             self.voice.for_each_level(agent_id, |id, level, speaking| {
                 let was_speaking = bridge.last_voice_speaking.get(&id).copied().unwrap_or(false);
                 if was_speaking != speaking {
                     bridge.last_voice_speaking.insert(id, speaking);
+                    let can_name = id == agent_id || world.rlva_can_name(id);
                     bridge.push_event(
                         "voice",
                         "SpeakerChanged",
                         json!({
-                            "avatar_uuid": id.to_string(),
+                            "avatar_uuid": if can_name { id.to_string() } else { Uuid::nil().to_string() },
                             "speaking": speaking,
                             "level": level,
                         }),
@@ -2215,7 +2512,7 @@ impl App {
         if self.mcp_bridge.events.is_none() {
             return;
         }
-        if !self.in_world() {
+        if !self.in_world() || self.world.rlva.has("shownearby") {
             self.mcp_bridge.known_radar_avatars.clear();
             self.mcp_bridge.radar_seeded = false;
             self.mcp_bridge.last_radar_poll = None;
@@ -2273,26 +2570,31 @@ impl App {
         seen.clear();
         self.mcp_bridge.radar_seen_scratch = seen;
 
+        let hide_loc = self.world.rlva.has("showloc");
         for (id, name, pos, dist) in entered {
             self.mcp_bridge.known_radar_avatars.insert(id, name.clone());
+            let can_name = self.world.rlva_can_name(id);
+            let display = if can_name { name } else { self.world.rlva_name_unless_hidden(id) };
             self.mcp_bridge.push_event(
                 "radar",
                 "AvatarEntered",
                 json!({
-                    "uuid": id.to_string(),
-                    "name": name,
-                    "position": pos,
+                    "uuid": if can_name { id.to_string() } else { Uuid::nil().to_string() },
+                    "name": display,
+                    "position": if hide_loc { Value::Null } else { json!(pos) },
                     "distance_m": (dist * 100.0).round() / 100.0,
                 }),
             );
         }
         for (id, name) in left {
+            let can_name = self.world.rlva_can_name(id);
+            let display = if can_name { name } else { self.world.rlva_name_unless_hidden(id) };
             self.mcp_bridge.push_event(
                 "radar",
                 "AvatarLeft",
                 json!({
-                    "uuid": id.to_string(),
-                    "name": name,
+                    "uuid": if can_name { id.to_string() } else { Uuid::nil().to_string() },
+                    "name": display,
                 }),
             );
         }
@@ -2374,6 +2676,21 @@ impl App {
         if reply_tx.is_closed() && !matches!(request, ViewerRequest::ApplyRollbacks { .. }) {
             return;
         }
+        if request.requires_lease()
+            && let Some(leases) = self.mcp_bridge.server_handle.as_ref().map(|h| &h.leases)
+        {
+            if leases.mode() == aurora_mcp::HumanMode::Hold {
+                let _ = reply_tx.send(Err(McpError::LeaseConflict {
+                    holder: "human".into(),
+                    remaining_secs: 0,
+                }));
+                return;
+            }
+            if !lease_id.as_deref().is_some_and(|id| leases.is_lease_active(id)) {
+                let _ = reply_tx.send(Err(McpError::NoActiveLease));
+                return;
+            }
+        }
         if let Err(err) = self.mcp_bridge.check_queue_capacity_for(&request) {
             let _ = reply_tx.send(Err(err));
             return;
@@ -2384,7 +2701,13 @@ impl App {
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(status)));
             }
             ViewerRequest::CapabilitiesRefresh => {
-                let region_name = self.in_world().then(|| self.world.region_name());
+                let region_name = self.in_world().then(|| {
+                    if self.world.rlva.has("showloc") {
+                        self.world.rlva_region_label()
+                    } else {
+                        self.world.region_name()
+                    }
+                });
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
                     "refreshed": true,
                     "connected": self.in_world(),
@@ -2392,7 +2715,13 @@ impl App {
                 }))));
             }
             ViewerRequest::CapabilitiesSummary => {
-                let region_name = self.in_world().then(|| self.world.region_name());
+                let region_name = self.in_world().then(|| {
+                    if self.world.rlva.has("showloc") {
+                        self.world.rlva_region_label()
+                    } else {
+                        self.world.region_name()
+                    }
+                });
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
                     "connected": self.in_world(),
                     "agent_id": self.world.agent_id.to_string(),
@@ -2462,7 +2791,14 @@ impl App {
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::RadarScanAvatars { max_radius_m, limit } => {
+                if self.world.rlva.has("shownearby") {
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                        "RLVa @shownearby prevents scanning nearby avatars".into(),
+                    )));
+                    return;
+                }
                 self.world.objects.refresh_labelled();
+                let hide_loc = self.world.rlva.has("showloc");
                 let me = self.world.agent.position;
                 let mut rows: Vec<(f32, usize, Vec3)> = self
                     .world
@@ -2486,17 +2822,23 @@ impl App {
                     .into_iter()
                     .filter_map(|(dist, idx, wpos)| {
                         let o = self.world.objects.get(idx)?;
+                        let is_self = o.full_id == self.world.agent_id;
+                        let can_name = is_self || self.world.rlva_can_name(o.full_id);
                         let anims = radar_avatar_animations(&self.world, &asset_ids, &o.full_id);
-                        let name = self.world.social.display_name_of(&o.full_id);
+                        let name = if is_self {
+                            self.world.social.display_name_of(&o.full_id)
+                        } else {
+                            self.world.rlva_name_unless_hidden(o.full_id)
+                        };
                         Some(json!({
-                            "uuid": o.full_id.to_string(),
+                            "uuid": if can_name { o.full_id.to_string() } else { Uuid::nil().to_string() },
                             "local_id": o.key.local_id,
                             "name": name,
-                            "position": [wpos.x, wpos.y, wpos.z],
+                            "position": if hide_loc { Value::Null } else { json!([wpos.x, wpos.y, wpos.z]) },
                             "distance_m": (dist * 100.0).round() / 100.0,
                             "sitting_on": o.parent_id,
                             "animations": anims,
-                            "is_self": o.full_id == self.world.agent_id,
+                            "is_self": is_self,
                         }))
                     })
                     .collect();
@@ -2518,6 +2860,7 @@ impl App {
                     let _ = reply_tx.send(Ok(ViewerResponse::Json(json)));
                 } else {
                     self.mcp_bridge.pending_radar.push_back(PendingRadar {
+                        region: self.world.main_region,
                         max_radius_m,
                         root_only,
                         name_filter,
@@ -2669,18 +3012,27 @@ impl App {
                         return;
                     }
                 }
+                if !position.iter().all(|c| c.is_finite()) {
+                    let _ = reply_tx.send(Err(McpError::InvalidParams("position must contain only finite numbers".into())));
+                    return;
+                }
                 if !stop_distance.is_finite() || stop_distance <= 0.0 {
                     let _ = reply_tx.send(Err(McpError::InvalidParams(
                         "stop_distance must be a finite positive number".into(),
                     )));
                     return;
                 }
-                if allow_flying {
+                if allow_flying && !self.world.agent.flying && crate::autopilot::can_takeoff(&self.world) {
+                    self.release_native_movelock();
+                    self.movement_runtime.cancel_water_exit();
                     self.world.agent.flying = true;
                 }
+                if self.mcp_bridge.mcp_walk.is_some() {
+                    self.mcp_finish_walk("interrupted");
+                }
                 let now = Instant::now();
-                let pilot =
-                    crate::autopilot::AutoPilot::start(self.world.agent.position, target, false, now).with_stop_distance(stop_distance);
+                let pilot = crate::autopilot::AutoPilot::start(self.world.agent.position, target, false, self.world.agent.flying, now)
+                    .with_stop_distance(stop_distance);
                 let effective_stop_distance = pilot.stop_distance();
                 self.autopilot = Some(pilot);
                 self.mcp_bridge.mcp_walk = Some(McpWalk {
@@ -2781,6 +3133,10 @@ impl App {
                 let dest = Vec3::from_array(position);
                 let current_name = self.world.region_name();
                 let target_region = region_name.unwrap_or_else(|| current_name.clone());
+                let prev_tp_op = self.mcp_bridge.active_teleport_op;
+                if op_id != 0 {
+                    self.mcp_bridge.active_teleport_op = Some(op_id);
+                }
                 let sent = if (target_region.is_empty() || target_region.eq_ignore_ascii_case(&current_name))
                     && let Some(handle) = self.world.main_region
                 {
@@ -2798,10 +3154,10 @@ impl App {
                     })
                 };
                 if let Err(e) = sent {
+                    self.mcp_bridge.active_teleport_op = prev_tp_op;
                     let _ = reply_tx.send(Err(e));
                     return;
                 }
-                self.mcp_bridge.active_teleport_op = (op_id != 0).then_some(op_id);
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
                     "status": "teleport_initiated",
                     "note": "subscribe to the 'teleport' event source for AgentMovementComplete / TeleportFailed",
@@ -2830,6 +3186,10 @@ impl App {
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::CameraControl { command } => {
+                if self.world.rlva.camera_view_held() && !matches!(command, CameraCommand::FollowAvatar | CameraCommand::Release) {
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa restricts moving the camera".into())));
+                    return;
+                }
                 let prev_action = RollbackAction::RestoreCamera {
                     mode: format!("{:?}", self.camera.mode),
                     position: [self.camera.position.x, self.camera.position.y, self.camera.position.z],
@@ -2850,6 +3210,12 @@ impl App {
                         pitch_deg,
                         yaw_deg,
                     } => {
+                        if !distance.is_finite() || !pitch_deg.is_finite() || !yaw_deg.is_finite() {
+                            let _ = reply_tx.send(Err(McpError::InvalidParams(
+                                "camera focus parameters (distance, pitch_deg, yaw_deg) must be finite".into(),
+                            )));
+                            return;
+                        }
                         let focus = self
                             .resolve_prim_index(&object_id)
                             .and_then(|idx| crate::build::replace::region_transform(&self.world, idx).map(|(p, _)| p))
@@ -2864,6 +3230,15 @@ impl App {
                         self.mcp_bridge.camera_free_slot = Some(slot_id);
                     }
                     CameraCommand::ManualTransform { position, focus, fov_deg } => {
+                        if !position.iter().all(|c| c.is_finite())
+                            || !focus.iter().all(|c| c.is_finite())
+                            || fov_deg.is_some_and(|f| !f.is_finite())
+                        {
+                            let _ = reply_tx.send(Err(McpError::InvalidParams(
+                                "camera transform parameters (position, focus, fov_deg) must be finite".into(),
+                            )));
+                            return;
+                        }
                         let slot_id = self.camera.set_free_view(
                             Vec3::from_array(position),
                             Vec3::from_array(focus),
@@ -2882,6 +3257,12 @@ impl App {
                         delta_pitch_deg,
                         zoom_delta,
                     } => {
+                        if !delta_yaw_deg.is_finite() || !delta_pitch_deg.is_finite() || !zoom_delta.is_finite() {
+                            let _ = reply_tx.send(Err(McpError::InvalidParams(
+                                "camera orbit parameters (delta_yaw_deg, delta_pitch_deg, zoom_delta) must be finite".into(),
+                            )));
+                            return;
+                        }
                         let current_dist = (self.camera.position - self.camera.target).length().max(0.5);
                         let new_dist = (current_dist + zoom_delta).max(0.5);
                         if self.mcp_bridge.camera_free_slot.is_some() {
@@ -2908,6 +3289,12 @@ impl App {
                         pitch_deg,
                         distance,
                     } => {
+                        if !yaw_deg.is_finite() || !pitch_deg.is_finite() || !distance.is_finite() {
+                            let _ = reply_tx.send(Err(McpError::InvalidParams(
+                                "mesh_preview_camera parameters (yaw_deg, pitch_deg, distance) must be finite".into(),
+                            )));
+                            return;
+                        }
                         let focus = self.world.agent.position + Vec3::new(0.0, 0.0, 0.5);
                         let yaw = yaw_deg.to_radians();
                         let pitch = pitch_deg.to_radians();
@@ -2920,10 +3307,11 @@ impl App {
                     }
                 }
                 self.mcp_bridge.last_offscreen_render = None;
+                let hide_loc = self.world.rlva.has("showloc");
                 let state = json!({
                     "mode": format!("{:?}", self.camera.mode),
-                    "position": [self.camera.position.x, self.camera.position.y, self.camera.position.z],
-                    "focus": [self.camera.target.x, self.camera.target.y, self.camera.target.z],
+                    "position": if hide_loc { Value::Null } else { json!([self.camera.position.x, self.camera.position.y, self.camera.position.z]) },
+                    "focus": if hide_loc { Value::Null } else { json!([self.camera.target.x, self.camera.target.y, self.camera.target.z]) },
                     "fov_deg": self.settings.camera.fov.to_degrees(),
                 });
                 let _ = reply_tx.send(Ok(ViewerResponse::CameraMutated {
@@ -3063,7 +3451,20 @@ impl App {
                     // request handled between frames (about_to_wait) arrives
                     // without this frame's renderer, but the window has one:
                     // queue it, and the next frame takes the picture.
-                    if renderer.is_none() && self.gfx.is_none() && crate::cli::get().headless {
+                    if let Some(r) = renderer.as_deref()
+                        && !r.can_capture()
+                    {
+                        let _ = reply_tx.send(Err(McpError::Internal(
+                            "viewport_capture ColorRgb is unavailable: renderer cannot capture frames".into(),
+                        )));
+                    } else if renderer.is_none()
+                        && let Some(gfx) = self.gfx.as_ref()
+                        && !gfx.renderer.can_capture()
+                    {
+                        let _ = reply_tx.send(Err(McpError::Internal(
+                            "viewport_capture ColorRgb is unavailable: renderer cannot capture frames".into(),
+                        )));
+                    } else if renderer.is_none() && self.gfx.is_none() && crate::cli::get().headless {
                         let _ = reply_tx.send(Err(McpError::Internal(
                             "viewport_capture ColorRgb is unavailable in CPU --headless mode; restart with --offscreen-gpu".into(),
                         )));
@@ -3072,6 +3473,7 @@ impl App {
                             include_ui,
                             include_hud,
                             dispatched_to_renderer: false,
+                            dispatched_at: None,
                             reply_tx,
                         });
                     }
@@ -3082,6 +3484,10 @@ impl App {
                 depth,
                 limit,
             } => {
+                if self.world.rlva.has("showinv") {
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
+                    return;
+                }
                 // a UUID, "/" for the root, or a path resolved name by name: an
                 // unknown path is an error, never the root in its place
                 let wanted = folder_id_or_path.trim();
@@ -3115,6 +3521,10 @@ impl App {
                 worn_only,
                 limit,
             } => {
+                if self.world.rlva.has("showinv") {
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
+                    return;
+                }
                 let folder_uuid = match folder_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(s) => match Uuid::parse_str(s) {
                         Ok(id) => Some(id),
@@ -3129,6 +3539,10 @@ impl App {
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::AppearanceGetWorn => {
+                if self.world.rlva.has("showinv") {
+                    let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
+                    return;
+                }
                 let worn = self.collect_worn_appearance();
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
                     "cof_ready": self.world.outfit.is_done() && self.appearance_ui.pending.is_none(),
@@ -3151,13 +3565,17 @@ impl App {
                     let _ = reply_tx.send(Err(McpError::NotInWorld));
                     return;
                 };
-                let known_local_ids: HashSet<u32> = self.world.objects.iter().map(|(_, o)| o.key.local_id).collect();
+                let known_local_ids: HashSet<u32> = self
+                    .world
+                    .objects
+                    .iter()
+                    .filter(|(_, o)| o.key.region == handle)
+                    .map(|(_, o)| o.key.local_id)
+                    .collect();
                 let pos_vec = Vec3::from_array(position);
                 let rot_quat = Quat::from_array(rotation_quat);
                 let scale_vec = Vec3::from_array(scale);
                 let shape = crate::build::shapes::shapes()[0].raw();
-
-                self.mcp_bridge.build_tx_mgr.register_rez(position, name, known_local_ids, reply_tx);
 
                 let prim = NewPrim {
                     handle,
@@ -3175,7 +3593,13 @@ impl App {
                     rotation: rot_quat,
                     state: 0,
                 };
-                self.send(NetCommand::Build(BuildCmd::Add(Box::new(prim))));
+                if let Err(e) = self.mcp_send(NetCommand::Build(BuildCmd::Add(Box::new(prim)))) {
+                    let _ = reply_tx.send(Err(e));
+                    return;
+                }
+                self.mcp_bridge
+                    .build_tx_mgr
+                    .register_rez(handle, position, name, known_local_ids, reply_tx);
                 // Immediately check if synchronous DemoSim already added the prim
                 self.progress_mcp_state_machines(renderer.as_deref_mut());
             }
@@ -3306,6 +3730,9 @@ impl App {
             }
             ViewerRequest::ApplyRollbacks { actions } => {
                 let restored = self.mcp_apply_rollbacks(actions);
+                if self.mcp_bridge.server_handle.as_ref().is_some_and(|h| h.leases.status().is_none()) {
+                    self.mcp_on_lease_ended();
+                }
                 let _ = reply_tx.send(Ok(ViewerResponse::Json(json!({
                     "restored_count": restored,
                 }))));
@@ -3821,9 +4248,13 @@ impl App {
                 self.start_mcp_landmark_create(name, folder_id, folder_path, timeout_ms, reply_tx);
             }
             ViewerRequest::TeleportLandmark { item_id, op_id } => {
+                let prev_tp_op = self.mcp_bridge.active_teleport_op;
+                if op_id != 0 {
+                    self.mcp_bridge.active_teleport_op = Some(op_id);
+                }
                 let resp = self.handle_mcp_teleport_landmark(item_id);
-                if resp.is_ok() {
-                    self.mcp_bridge.active_teleport_op = (op_id != 0).then_some(op_id);
+                if resp.is_err() {
+                    self.mcp_bridge.active_teleport_op = prev_tp_op;
                 }
                 let _ = reply_tx.send(resp);
             }
@@ -3832,9 +4263,13 @@ impl App {
                 let _ = reply_tx.send(resp);
             }
             ViewerRequest::TeleportHome { op_id } => {
+                let prev_tp_op = self.mcp_bridge.active_teleport_op;
+                if op_id != 0 {
+                    self.mcp_bridge.active_teleport_op = Some(op_id);
+                }
                 let resp = self.handle_mcp_teleport_home();
-                if resp.is_ok() {
-                    self.mcp_bridge.active_teleport_op = (op_id != 0).then_some(op_id);
+                if resp.is_err() {
+                    self.mcp_bridge.active_teleport_op = prev_tp_op;
                 }
                 let _ = reply_tx.send(resp);
             }
@@ -4046,10 +4481,15 @@ impl App {
                 // applied and saved by the frame's settings pass, as a
                 // change made in Preferences or Debug Settings
                 self.folders.settings_changed = true;
+                let canonical_current = crate::settings::registry::entries(&self.settings, &defaults)
+                    .into_iter()
+                    .find(|e| e.key == canonical_key)
+                    .map(|e| e.value)
+                    .unwrap_or(value);
                 Ok(ViewerResponse::SettingMutated {
                     key: canonical_key,
                     previous_value: prev_val,
-                    current_value: value,
+                    current_value: canonical_current,
                 })
             }
             Err(err) => Err(McpError::InvalidParams(format!("Failed to set '{canonical_key}': {err}"))),
@@ -4326,6 +4766,20 @@ impl App {
         renderer: Option<&Renderer>,
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
+        let now = Instant::now();
+        let blindfolded = self.world.rlva.second_camera_blocked()
+            || self.world.rlva.has("setsphere")
+            || self.world.rlva.has("setoverlay")
+            || self.world.rlva.has("setcam_textures")
+            || self.world.rlva.has("camtextures")
+            || !self.world.rlva_overlay_frames(now).is_empty()
+            || !self.world.rlva_sphere_frames(self.camera.position, now).is_empty();
+        if blindfolded {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "RLVa vision restriction blocks DepthApprox capture".into(),
+            )));
+            return;
+        }
         let Some(slot) = DepthCaptureSlot::try_acquire() else {
             let _ = reply_tx.send(Err(McpError::RateLimited {
                 category: "viewport_capture".into(),
@@ -4334,6 +4788,7 @@ impl App {
             }));
             return;
         };
+        let hide_loc = self.world.rlva.has("showloc");
         let w = width.clamp(32, 1024);
         let h = height.clamp(32, 1024);
         let (win_w, win_h) = renderer.map_or((1280, 720), |r| r.size());
@@ -4414,8 +4869,16 @@ impl App {
                 rgba_bytes: rgba,
                 near_clip: near,
                 far_clip: far,
-                camera_position: [cam_pos.x, cam_pos.y, cam_pos.z],
-                camera_focus: [cam_target.x, cam_target.y, cam_target.z],
+                camera_position: if hide_loc {
+                    [0.0, 0.0, 0.0]
+                } else {
+                    [cam_pos.x, cam_pos.y, cam_pos.z]
+                },
+                camera_focus: if hide_loc {
+                    [0.0, 0.0, 0.0]
+                } else {
+                    [cam_target.x, cam_target.y, cam_target.z]
+                },
                 in_demo_mode,
             };
             let _ = reply_tx.send(Ok(ViewerResponse::FrameCaptured(frame)));
@@ -5018,16 +5481,32 @@ impl App {
             return Err(McpError::NotInWorld);
         };
         let mut updates = Vec::new();
+        let mut name_cmds = Vec::new();
+        let mut desc_cmds = Vec::new();
         for spec in &transforms {
             let (idx, _) = self.resolve_prim_by_local_id(spec.local_id)?;
             self.check_object_modify_permission(idx)?;
+            if let Some(p) = spec.position {
+                check_finite_arr(p, "position")?;
+            }
+            if let Some(s) = spec.scale {
+                check_finite_arr(s, "scale")?;
+            }
+            if let Some(e) = spec.rotation_euler_deg {
+                check_finite_arr(e, "rotation_euler_deg")?;
+            }
             // UPD_LINKED_SETS: without it a root's move left every child where
             // it was (an Incubator's lamp and eggs stayed 23 cm up when its root
             // was lowered, 15 Nov)
             let is_root = self.world.objects.get(idx).is_some_and(|o| o.parent_id == 0);
             let new_pos = spec.position.map(Vec3::from_array);
             let new_rot = if let Some(q) = spec.rotation_quat {
-                Some(Quat::from_array(q).normalize())
+                check_finite_arr(q, "rotation_quat")?;
+                let quat = Quat::from_array(q);
+                if quat.length_squared() <= 1e-12 {
+                    return Err(McpError::InvalidParams("rotation_quat must be non-zero".into()));
+                }
+                Some(quat.normalize())
             } else {
                 spec.rotation_euler_deg
                     .map(|r| Quat::from_euler(EulerRot::XYZ, r[0].to_radians(), r[1].to_radians(), r[2].to_radians()))
@@ -5044,22 +5523,28 @@ impl App {
                 });
             }
             if let Some(name) = &spec.name {
-                self.send(NetCommand::Build(BuildCmd::SetName {
-                    handle,
-                    local_ids: vec![spec.local_id],
-                    name: name.clone(),
-                }));
+                name_cmds.push((spec.local_id, name.clone()));
             }
             if let Some(desc) = &spec.description {
-                self.send(NetCommand::Build(BuildCmd::SetDescription {
-                    handle,
-                    local_ids: vec![spec.local_id],
-                    description: desc.clone(),
-                }));
+                desc_cmds.push((spec.local_id, desc.clone()));
             }
         }
         if !updates.is_empty() {
             self.mcp_send(NetCommand::Build(BuildCmd::Transform { handle, updates }))?;
+        }
+        for (local_id, name) in name_cmds {
+            self.mcp_send(NetCommand::Build(BuildCmd::SetName {
+                handle,
+                local_ids: vec![local_id],
+                name,
+            }))?;
+        }
+        for (local_id, description) in desc_cmds {
+            self.mcp_send(NetCommand::Build(BuildCmd::SetDescription {
+                handle,
+                local_ids: vec![local_id],
+                description,
+            }))?;
         }
         Ok(ViewerResponse::Json(json!({
             "transformed_count": transforms.len(),
@@ -5080,6 +5565,21 @@ impl App {
         let Some(handle) = self.world.main_region else {
             return Err(McpError::NotInWorld);
         };
+        if let Some(pc) = path_cut {
+            check_finite_arr(pc, "path_cut")?;
+        }
+        if let Some(pc) = profile_cut {
+            check_finite_arr(pc, "profile_cut")?;
+        }
+        if let Some(h) = hollow {
+            check_finite_f32(h, "hollow")?;
+        }
+        if let Some(tw) = twist {
+            check_finite_arr(tw, "twist")?;
+        }
+        if let Some(rgba) = color {
+            check_finite_arr(rgba, "color")?;
+        }
         let (idx, _) = self.resolve_prim_by_local_id(local_id)?;
         self.check_object_modify_permission(idx)?;
         let resolved_texture = texture_id
@@ -5109,8 +5609,10 @@ impl App {
 
         if color.is_some() || resolved_texture.is_some() {
             let num_faces = self.build.num_faces(&self.world, idx);
-            let obj = self.world.objects.get_mut(idx).unwrap();
-            let mut te = obj.te.as_deref().cloned().unwrap_or_default();
+            let (mut te, media_url) = {
+                let obj = self.world.objects.get(idx).unwrap();
+                (obj.te.as_deref().cloned().unwrap_or_default(), obj.media_url.clone())
+            };
             if let Some(rgba) = color {
                 for face in &mut te.faces {
                     face.color = rgba;
@@ -5122,15 +5624,16 @@ impl App {
                 }
             }
             let packed = aurora_prim::te::pack_texture_entry(&te, num_faces);
-            let media_url = obj.media_url.clone();
-            obj.te = Some(Arc::new(te));
-            obj.material_dirty = true;
-            self.send(NetCommand::Build(BuildCmd::SetTextures {
+            self.mcp_send(NetCommand::Build(BuildCmd::SetTextures {
                 handle,
                 local_id,
                 media_url,
                 texture_entry: packed,
-            }));
+            }))?;
+            if let Some(obj) = self.world.objects.get_mut(idx) {
+                obj.te = Some(Arc::new(te));
+                obj.material_dirty = true;
+            }
         }
 
         Ok(ViewerResponse::Json(json!({
@@ -5329,6 +5832,16 @@ impl App {
             object: object_uuid,
             item: item.item_id,
         };
+        if let Err(e) = self.mcp_send(NetCommand::LoadScript {
+            request,
+            target,
+            handle,
+            owner: item.owner_id,
+            asset: item.asset_id,
+        }) {
+            let _ = reply_tx.send(Err(e));
+            return;
+        }
         self.mcp_bridge.pending_script_reads.insert(
             request,
             PendingScriptRead {
@@ -5340,13 +5853,6 @@ impl App {
                 reply_tx,
             },
         );
-        self.send(NetCommand::LoadScript {
-            request,
-            target,
-            handle,
-            owner: item.owner_id,
-            asset: item.asset_id,
-        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5406,18 +5912,7 @@ impl App {
                 }
             },
         };
-        let experience = if let Some(id) = explicit_experience {
-            id
-        } else if source_code.contains("llRequestExperiencePermissions")
-            || source_code.contains("experience_permissions")
-            || source_code.contains("llSitOnLink")
-            || source_code.contains("llAgentInExperience")
-            || script_name.starts_with("SLC_Ball_Seat")
-        {
-            uuid::uuid!("c464cb46-f477-11e8-9486-fa4c4c716c89")
-        } else {
-            Uuid::nil()
-        };
+        let experience = explicit_experience.unwrap_or_else(Uuid::nil);
 
         let is_lua = matches!(compile, aurora_net::scripts::CompileTarget::Luau);
         if self.world.rlva.has("viewscript") {
@@ -5577,13 +6072,16 @@ impl App {
                 creation_date: now,
                 ..Default::default()
             };
-            self.send(NetCommand::Build(BuildCmd::RezScript {
+            if let Err(e) = self.mcp_send(NetCommand::Build(BuildCmd::RezScript {
                 handle,
                 local_id: object_local_id,
                 enabled: false,
                 group_id: self.world.groups.active,
                 item: Box::new(new_task_item),
-            }));
+            })) {
+                let _ = reply_tx.send(Err(e));
+                return;
+            }
             self.build.contents_changed(object_uuid);
             self.build.request_contents(&self.world, idx, true);
             self.flush_build();
@@ -5648,6 +6146,20 @@ impl App {
             object: object_uuid,
             item: resolved_item_id,
         };
+        if let Err(e) = self.mcp_send(NetCommand::SaveScript {
+            request,
+            target,
+            handle,
+            options: ScriptOptions {
+                compile,
+                running,
+                experience,
+            },
+            source: source_code,
+        }) {
+            let _ = reply_tx.send(Err(e));
+            return;
+        }
         self.mcp_bridge.pending_script_compiles.insert(
             request,
             PendingScriptCompile {
@@ -5662,17 +6174,6 @@ impl App {
                 reply_tx,
             },
         );
-        self.send(NetCommand::SaveScript {
-            request,
-            target,
-            handle,
-            options: ScriptOptions {
-                compile,
-                running,
-                experience,
-            },
-            source: source_code,
-        });
     }
 
     /// The open script prompts (script_prompts): llDialog, llTextBox and
@@ -5851,26 +6352,51 @@ impl App {
                     }
                 }
                 RollbackAction::RestoreCamera {
-                    mode: _,
+                    mode,
                     position,
                     focus,
                     fov,
                 } => {
+                    let restore_mode = |app: &mut Self| {
+                        if mode == "Mouselook" {
+                            app.camera.change_to_mouselook(&mut app.world.agent, &app.settings.camera, false);
+                            app.set_mouselook_grab(app.camera.mouselook());
+                        } else if mode == "ThirdPerson" {
+                            app.camera.set_view(
+                                Vec3::from_array(position),
+                                Vec3::from_array(focus),
+                                &mut app.world.agent,
+                                &app.settings.camera,
+                            );
+                        }
+                    };
                     if let Some(slot_id) = self.mcp_bridge.camera_free_slot.take() {
                         // Release only the matching agent-owned slot; restores a
-                        // saved user-owned free camera if one was active before.
-                        self.camera.end_agent_free(slot_id, &self.settings.camera);
+                        // saved user-owned free camera if one was active before,
+                        // or restores the saved non-free camera mode (e.g. mouselook).
+                        if self.camera.end_agent_free(slot_id, &self.settings.camera) {
+                            if self.camera.free().is_none() {
+                                restore_mode(self);
+                            }
+                            self.settings.camera.fov = fov;
+                            self.camera.fov_y = fov;
+                            restored += 1;
+                        }
                     } else if self.camera.free().is_none() {
-                        self.camera.set_view(
-                            Vec3::from_array(position),
-                            Vec3::from_array(focus),
-                            &mut self.world.agent,
-                            &self.settings.camera,
-                        );
+                        if mode == "Mouselook" {
+                            restore_mode(self);
+                        } else {
+                            self.camera.set_view(
+                                Vec3::from_array(position),
+                                Vec3::from_array(focus),
+                                &mut self.world.agent,
+                                &self.settings.camera,
+                            );
+                        }
+                        self.settings.camera.fov = fov;
+                        self.camera.fov_y = fov;
+                        restored += 1;
                     }
-                    self.settings.camera.fov = fov;
-                    self.camera.fov_y = fov;
-                    restored += 1;
                 }
                 RollbackAction::ResetPoser => {
                     self.mcp_bridge.mcp_poses.clear();
@@ -5991,10 +6517,9 @@ impl App {
             }
             Some(crate::ui::agent_control::AgentControlAction::TakeBack) => {
                 let previous_owner = view.active.as_ref().map(|a| a.owner.clone());
-                self.mcp_bridge.voice_transmit_lease = None;
-                self.voice.set_transmit(self.talking());
                 let rollbacks = leases.human_take_back();
                 self.mcp_apply_rollbacks(rollbacks);
+                self.mcp_on_lease_ended();
                 events.publish(
                     "lease",
                     "LeaseTakenBack",
@@ -6002,8 +6527,23 @@ impl App {
                 );
             }
             Some(crate::ui::agent_control::AgentControlAction::Mode(mode)) => {
-                leases.set_mode(mode);
-                events.publish("lease", "HumanModeChanged", json!({ "mode": mode }));
+                if mode == aurora_mcp::HumanMode::Hold {
+                    let previous_owner = view.active.as_ref().map(|a| a.owner.clone());
+                    let rollbacks = leases.human_take_back();
+                    self.mcp_apply_rollbacks(rollbacks);
+                    self.mcp_on_lease_ended();
+                    if previous_owner.is_some() {
+                        events.publish(
+                            "lease",
+                            "LeaseTakenBack",
+                            json!({ "previous_owner": previous_owner, "mode": "hold" }),
+                        );
+                    }
+                    events.publish("lease", "HumanModeChanged", json!({ "mode": mode }));
+                } else {
+                    leases.set_mode(mode);
+                    events.publish("lease", "HumanModeChanged", json!({ "mode": mode }));
+                }
             }
             Some(crate::ui::agent_control::AgentControlAction::SendMessage { text, target_agent }) => {
                 match human_chat.post_from_human(&text, target_agent) {
@@ -6431,13 +6971,14 @@ impl App {
                 let local = choice == crate::imports::Choice::Local;
                 self.imports.open(choice);
                 self.imports.open = true;
-                if !self.imports.load_paths(
+                if !self.imports.load_paths_confined(
                     &self.scene.jobs,
                     &self.egui_ctx,
                     self.settings.imports.texture(),
                     choice,
                     local,
                     path_bufs,
+                    aurora_mcp::asset_inspect::collect_allowed_roots(),
                 ) {
                     return Err(McpError::Internal(
                         "importer is busy with another file load or dialog; retry shortly".into(),
@@ -6588,6 +7129,10 @@ impl App {
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
         renderer: Option<&mut Renderer>,
     ) {
+        if self.world.rlva.has("showinv") {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
+            return;
+        }
         let Some(handle) = self.world.main_region else {
             let _ = reply_tx.send(Err(McpError::NotInWorld));
             return;
@@ -6596,6 +7141,17 @@ impl App {
             let _ = reply_tx.send(Err(McpError::InvalidParams(format!("Inventory item {item_id} not found"))));
             return;
         };
+        if !position.iter().all(|c| c.is_finite()) {
+            let _ = reply_tx.send(Err(McpError::InvalidParams("position must contain only finite numbers".into())));
+            return;
+        }
+        if self.mcp_bridge.is_inventory_item_reserved(&item.id) {
+            let _ = reply_tx.send(Err(McpError::InvalidParams(format!(
+                "inventory item {} is reserved by an in-flight replacement; retry shortly",
+                item.id
+            ))));
+            return;
+        }
         if item.asset_type != 6 && item.inv_type != 6 {
             let type_str = Self::inventory_item_type_str(item.asset_type, item.inv_type);
             let _ = reply_tx.send(Err(McpError::InvalidParams(format!(
@@ -6604,7 +7160,13 @@ impl App {
             ))));
             return;
         }
-        let known_local_ids: HashSet<u32> = self.world.objects.iter().map(|(_, o)| o.key.local_id).collect();
+        let known_local_ids: HashSet<u32> = self
+            .world
+            .objects
+            .iter()
+            .filter(|(_, o)| o.key.region == handle)
+            .map(|(_, o)| o.key.local_id)
+            .collect();
         let pos_vec = Vec3::from_array(position);
         let item_name = item.name.clone();
         let remove =
@@ -6617,11 +7179,7 @@ impl App {
             item.parent
         };
 
-        self.mcp_bridge
-            .build_tx_mgr
-            .register_rez(position, Some(item_name), known_local_ids, reply_tx);
-
-        self.send(NetCommand::Build(BuildCmd::RezInventory(Box::new(
+        if let Err(e) = self.mcp_send(NetCommand::Build(BuildCmd::RezInventory(Box::new(
             aurora_net::inventory::rez::RezInventory {
                 handle,
                 group: self.world.group_for_rez(self.settings.build.rez_under_land_group),
@@ -6635,7 +7193,13 @@ impl App {
                 from_task: Uuid::nil(),
                 notecard: None,
             },
-        ))));
+        )))) {
+            let _ = reply_tx.send(Err(e));
+            return;
+        }
+        self.mcp_bridge
+            .build_tx_mgr
+            .register_rez(handle, position, Some(item_name), known_local_ids, reply_tx);
         self.progress_mcp_state_machines(renderer);
     }
 
@@ -6859,6 +7423,21 @@ impl App {
         let Some(handle) = self.world.main_region else {
             return Err(McpError::NotInWorld);
         };
+        if let Some(rgba) = color {
+            check_finite_arr(rgba, "color")?;
+        }
+        if let Some(r) = repeats {
+            check_finite_arr(r, "repeats")?;
+        }
+        if let Some(o) = offsets {
+            check_finite_arr(o, "offsets")?;
+        }
+        if let Some(rot) = rotation_rad {
+            check_finite_f32(rot, "rotation_rad")?;
+        }
+        if let Some(g) = glow {
+            check_finite_f32(g, "glow")?;
+        }
         let (idx, _) = self.resolve_prim_by_local_id(local_id)?;
         self.check_object_modify_permission(idx)?;
 
@@ -6869,6 +7448,12 @@ impl App {
         // entry may carry 8)
         let faces_here = num_faces.clamp(1, te.faces.len().max(1));
         let target_indices: Vec<usize> = match face {
+            Some(f) if f < -1 => {
+                return Err(McpError::InvalidParams(format!(
+                    "face {f} out of range (-1 for all faces or 0..{})",
+                    faces_here - 1
+                )));
+            }
             Some(f) if f >= 0 && (f as usize) < faces_here => vec![f as usize],
             Some(f) if f >= 0 => {
                 return Err(McpError::InvalidParams(format!(
@@ -6879,52 +7464,9 @@ impl App {
             _ => (0..faces_here).collect(),
         };
 
-        let resolved_texture = texture_id
-            .map(|tex| self.resolve_and_admit_prim_asset(idx, tex, 0, "texture"))
-            .transpose()?;
-        let material_asset = material_id
-            .map(|mat| self.resolve_and_admit_prim_asset(idx, mat, 57, "material"))
-            .transpose()?;
-
-        for &fi in &target_indices {
-            if let Some(tf) = te.faces.get_mut(fi) {
-                if let Some(tex) = resolved_texture {
-                    tf.texture = tex;
-                }
-                if let Some(rgba) = color {
-                    tf.color = rgba;
-                }
-                if let Some([sx, sy]) = repeats {
-                    tf.scale_s = sx;
-                    tf.scale_t = sy;
-                }
-                if let Some([ox, oy]) = offsets {
-                    tf.offset_s = ox;
-                    tf.offset_t = oy;
-                }
-                if let Some(rot) = rotation_rad {
-                    tf.rotation = rot;
-                }
-                if let Some(g) = glow {
-                    tf.glow = g.clamp(0.0, 1.0);
-                }
-                if let Some(bs) = bump_shiny {
-                    let fb_bit = tf.bump_shiny_fullbright & 0x20;
-                    tf.bump_shiny_fullbright = (bs & !0x20) | fb_bit;
-                }
-                if let Some(fb) = fullbright {
-                    if fb {
-                        tf.bump_shiny_fullbright |= 0x20;
-                    } else {
-                        tf.bump_shiny_fullbright &= !0x20;
-                    }
-                }
-            }
-        }
-
-        // Resolve existing legacy materials BEFORE mutating textures so an
-        // uncached face material is fetched without overwriting unrelated
-        // normal/specular maps with defaults.
+        // Resolve existing legacy materials BEFORE admitting any no-copy
+        // inventory assets or mutating textures so an uncached face material
+        // fails cleanly without consuming items or overwriting normal/specular maps.
         let mut resolved_legacy_puts: Option<Vec<(usize, u8, Uuid, crate::scene::legacy_mat::LegacyMaterial)>> = None;
         if let Some(am) = alpha_mode {
             let clamped_mode = am.min(3);
@@ -6976,6 +7518,49 @@ impl App {
             resolved_legacy_puts = Some(puts);
         }
 
+        let resolved_texture = texture_id
+            .map(|tex| self.resolve_and_admit_prim_asset(idx, tex, 0, "texture"))
+            .transpose()?;
+        let material_asset = material_id
+            .map(|mat| self.resolve_and_admit_prim_asset(idx, mat, 57, "material"))
+            .transpose()?;
+
+        for &fi in &target_indices {
+            if let Some(tf) = te.faces.get_mut(fi) {
+                if let Some(tex) = resolved_texture {
+                    tf.texture = tex;
+                }
+                if let Some(rgba) = color {
+                    tf.color = rgba;
+                }
+                if let Some([sx, sy]) = repeats {
+                    tf.scale_s = sx;
+                    tf.scale_t = sy;
+                }
+                if let Some([ox, oy]) = offsets {
+                    tf.offset_s = ox;
+                    tf.offset_t = oy;
+                }
+                if let Some(rot) = rotation_rad {
+                    tf.rotation = rot;
+                }
+                if let Some(g) = glow {
+                    tf.glow = g.clamp(0.0, 1.0);
+                }
+                if let Some(bs) = bump_shiny {
+                    let fb_bit = tf.bump_shiny_fullbright & 0x20;
+                    tf.bump_shiny_fullbright = (bs & !0x20) | fb_bit;
+                }
+                if let Some(fb) = fullbright {
+                    if fb {
+                        tf.bump_shiny_fullbright |= 0x20;
+                    } else {
+                        tf.bump_shiny_fullbright &= !0x20;
+                    }
+                }
+            }
+        }
+
         let te_changed = resolved_texture.is_some()
             || color.is_some()
             || repeats.is_some()
@@ -6986,16 +7571,17 @@ impl App {
             || fullbright.is_some();
         if te_changed {
             let packed = aurora_prim::te::pack_texture_entry(&te, num_faces);
-            let obj = self.world.objects.get_mut(idx).unwrap();
-            let media_url = obj.media_url.clone();
-            obj.te = Some(Arc::new(te));
-            obj.material_dirty = true;
-            self.send(NetCommand::Build(BuildCmd::SetTextures {
+            let media_url = self.world.objects.get(idx).unwrap().media_url.clone();
+            self.mcp_send(NetCommand::Build(BuildCmd::SetTextures {
                 handle,
                 local_id,
                 media_url,
                 texture_entry: packed,
-            }));
+            }))?;
+            if let Some(obj) = self.world.objects.get_mut(idx) {
+                obj.te = Some(Arc::new(te));
+                obj.material_dirty = true;
+            }
         }
 
         if let Some(resolved_puts) = resolved_legacy_puts {
@@ -7045,16 +7631,48 @@ impl App {
 
     // ---- Phase 6: Suite 2 — Remaining 13 Legacy Viewer MCP Tools (43/43 Parity) ----
 
+    fn mcp_upload_prices(&self) -> aurora_net::inventory::upload::Prices {
+        if self.demo {
+            aurora_net::inventory::upload::Prices {
+                texture: Some(10),
+                large_texture: Some(40),
+                sound: Some(10),
+                animation: Some(10),
+            }
+        } else {
+            self.world
+                .login
+                .as_ref()
+                .map(|l| aurora_net::inventory::upload::Prices::from_login(&l.raw))
+                .unwrap_or_default()
+        }
+        .with_fallback(self.world.upload_cost)
+    }
+
     fn handle_mcp_mesh_upload_status(&self) -> Result<ViewerResponse, McpError> {
         const LEVEL_NAMES: [&str; 4] = ["lowest", "low", "medium", "high"];
+        let prices = self.mcp_upload_prices();
+        let total_cost = self.imports.total(&prices).map(i64::from);
         let mut entries_json = Vec::new();
         for entry in &self.imports.entries {
+            let entry_cost: Option<i64> = if entry.local {
+                Some(0)
+            } else {
+                match &entry.source {
+                    Some(crate::imports::Source::Mesh(draft)) => draft.quote.as_ref().map(|q| i64::from(q.cost)),
+                    Some(crate::imports::Source::Texture(_) | crate::imports::Source::Stored(_, _)) => prices.texture.map(i64::from),
+                    Some(crate::imports::Source::Sound(_)) => prices.sound.map(i64::from),
+                    Some(crate::imports::Source::Animation { .. }) => prices.animation.map(i64::from),
+                    _ => None,
+                }
+            };
             let mut item = json!({
                 "id": entry.id.to_string(),
                 "name": entry.name,
                 "path": entry.path.display().to_string(),
                 "local": entry.local,
                 "selected": entry.selected,
+                "upload_cost_l$": entry_cost,
                 "status": format!("{:?}", entry.status),
                 "error": match &entry.status {
                     crate::imports::Status::Error(e) => Some(e.as_str()),
@@ -7137,6 +7755,7 @@ impl App {
             "busy": self.imports.busy(),
             "choice": format!("{:?}", self.imports.choice),
             "pending_files": self.imports.pending_files.is_some(),
+            "total_upload_cost_l$": total_cost,
             "entries_count": entries_json.len(),
             "entries": entries_json,
         })))
@@ -7167,13 +7786,14 @@ impl App {
         let choice = self.imports.choice;
         let local = choice == crate::imports::Choice::Local;
         self.imports.open = true;
-        if !self.imports.load_paths(
+        if !self.imports.load_paths_confined(
             &self.scene.jobs,
             &self.egui_ctx,
             self.settings.imports.texture(),
             choice,
             local,
             vec![path.clone()],
+            aurora_mcp::asset_inspect::collect_allowed_roots(),
         ) {
             return Err(McpError::Internal(
                 "importer is busy with another file load or dialog; retry shortly".into(),
@@ -7299,6 +7919,7 @@ impl App {
             let matched = match match_mode {
                 "exact" => hay == q,
                 "prefix" => hay.starts_with(&q),
+                "glob" | "wildcard" => glob_match(&q, &hay),
                 _ => q.is_empty() || hay.contains(&q),
             };
             if matched {
@@ -7544,14 +8165,172 @@ impl App {
     // ---- Phase 6: Suite 3 — In-World Object Interaction, Notecards & Particles ----
 
     pub(super) fn flush_mcp_object_releases(&mut self) {
+        self.flush_mcp_object_releases_with(|| McpError::NotInWorld);
+    }
+
+    fn flush_mcp_object_releases_with(&mut self, err: impl Fn() -> McpError) {
         while let Some(rel) = self.mcp_bridge.pending_object_releases.pop_front() {
             let _ = self.mcp_send(NetCommand::ObjectRelease {
                 handle: rel.handle,
                 local_id: rel.local_id,
                 surface: rel.surface,
             });
-            let _ = rel.reply_tx.send(Err(McpError::NotInWorld));
+            let _ = rel.reply_tx.send(Err(err()));
         }
+    }
+
+    /// Tears down active MCP control effects whenever a lease ends, expires,
+    /// is released, or is taken back / switched to `Hold`.
+    pub(super) fn mcp_on_lease_ended(&mut self) {
+        self.mcp_bridge.last_active_lease_id = None;
+        if let Some(walk) = self.mcp_bridge.mcp_walk.as_ref().filter(|w| w.outcome.is_none()) {
+            let target = walk.target;
+            if self.autopilot.as_ref().is_some_and(|ap| ap.target == target) {
+                self.stop_autopilot(false);
+            }
+            self.mcp_finish_walk("cancelled");
+        }
+        self.flush_mcp_object_releases_with(|| McpError::NoActiveLease);
+        if let Some(active) = self.mcp_bridge.cof_queue.active.take() {
+            let _ = active.reply_tx.send(Err(McpError::NoActiveLease));
+        }
+        while let Some(queued) = self.mcp_bridge.cof_queue.queue.pop_front() {
+            let _ = queued.reply_tx.send(Err(McpError::NoActiveLease));
+        }
+        if let Some(h) = self.mcp_bridge.server_handle.as_ref() {
+            h.approvals.clear();
+        }
+        self.mcp_bridge.voice_transmit_lease = None;
+        self.voice.set_transmit(self.talking());
+        self.voice.clear_mcp_mutes(|id| self.world.voice_blocked(id));
+    }
+
+    /// Idempotent session cleanup invoked on disconnect, logout, and `back_to_login`:
+    /// fails every in-flight world waiter with `NotInWorld` and clears per-session state.
+    pub(super) fn mcp_on_session_ended(&mut self) {
+        self.mcp_bridge.last_active_lease_id = None;
+        if let Some(walk) = self.mcp_bridge.mcp_walk.as_ref().filter(|w| w.outcome.is_none()) {
+            let target = walk.target;
+            if self.autopilot.as_ref().is_some_and(|ap| ap.target == target) {
+                self.stop_autopilot(false);
+            }
+            self.mcp_finish_walk("cancelled");
+        }
+        self.mcp_bridge.mcp_walk = None;
+        self.mcp_bridge.active_teleport_op = None;
+        self.flush_mcp_object_releases();
+
+        if let Some(active) = self.mcp_bridge.cof_queue.active.take() {
+            let _ = active.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(queued) = self.mcp_bridge.cof_queue.queue.pop_front() {
+            let _ = queued.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.build_tx_mgr.pending_rez.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        self.mcp_bridge.build_tx_mgr.claimed_local_ids.clear();
+        self.mcp_bridge.rez_probed_uuids.clear();
+
+        while let Some(p) = self.mcp_bridge.pending_script_inspects.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_script_creations.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        for (_, p) in self.mcp_bridge.pending_script_reads.drain() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        for (_, p) in self.mcp_bridge.pending_script_compiles.drain() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        self.mcp_bridge.claimed_script_ids.clear();
+
+        while let Some(p) = self.mcp_bridge.pending_contents.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        self.mcp_bridge.mcp_owned_copy_requests.clear();
+        self.mcp_bridge.early_copied_folders.clear();
+        self.mcp_bridge.mcp_owned_notecard_requests.clear();
+        self.mcp_bridge.early_notecard_saves.clear();
+        self.mcp_bridge.reserved_inventory_items.clear();
+
+        while let Some(p) = self.mcp_bridge.pending_takes.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        self.mcp_bridge.claimed_take_item_ids.clear();
+        while let Some(p) = self.mcp_bridge.pending_saves.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_trash.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_radar.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_offers.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_object_inspects.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_map_lookups.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_searches.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_profiles.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_media_info.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_landmarks.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        self.mcp_bridge.claimed_landmark_ids.clear();
+        while let Some(p) = self.mcp_bridge.pending_duplicates.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        self.mcp_bridge.claimed_duplicate_ids.clear();
+        while let Some(p) = self.mcp_bridge.pending_media_edits.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_folder_creates.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_inv_moves.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_inv_renames.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_physics_edits.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        for (_, p) in self.mcp_bridge.pending_notecard_creates.drain() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        for (_, p) in self.mcp_bridge.pending_notecard_saves.drain() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+        while let Some(p) = self.mcp_bridge.pending_notecard_drops.pop_front() {
+            let _ = p.reply_tx.send(Err(McpError::NotInWorld));
+        }
+
+        self.mcp_bridge.clear_session_caches(false);
+        self.mcp_bridge.voice_transmit_lease = None;
+        self.voice.set_transmit(self.talking());
+        self.voice.clear_mcp_mutes(|id| self.world.voice_blocked(id));
+        self.mcp_bridge.mcp_poses.clear();
+        self.mcp_bridge.pre_lease_local_env = None;
+        self.mcp_bridge.pending_env_rollback = None;
+        self.mcp_bridge.session_lindens_spent = 0;
+        self.mcp_bridge.session_upload_spent = 0;
+        self.mcp_bridge.pending_upload_reservation = None;
+        self.mcp_bridge.last_health = None;
+        self.mcp_bridge.last_seen_notification_id = 0;
     }
 
     fn handle_mcp_object_touch(
@@ -7567,6 +8346,20 @@ impl App {
             let _ = reply_tx.send(Err(McpError::NotInWorld));
             return;
         };
+        if face < -1 {
+            let _ = reply_tx.send(Err(McpError::InvalidParams(format!("face {face} out of range (-1 or >= 0)"))));
+            return;
+        }
+        if !uv.iter().all(|c| c.is_finite()) || !st.iter().all(|c| c.is_finite()) {
+            let _ = reply_tx.send(Err(McpError::InvalidParams("uv and st must be finite".into())));
+            return;
+        }
+        if self.world.rlva_drops_picks() {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                "RLVa restricts interacting with world objects".into(),
+            )));
+            return;
+        }
         let (idx, _) = match self.resolve_prim_by_local_id(local_id) {
             Ok(v) => v,
             Err(e) => {
@@ -7575,7 +8368,9 @@ impl App {
             }
         };
         let obj = self.world.objects.get(idx).unwrap();
-        let pos = obj.position;
+        let pos = crate::build::replace::region_transform(&self.world, idx)
+            .map(|(p, _)| p)
+            .unwrap_or(obj.position);
         let surface = aurora_net::TouchSurface {
             uv: Vec3::new(uv[0], uv[1], 0.0),
             st: Vec3::new(st[0], st[1], 0.0),
@@ -7633,9 +8428,9 @@ impl App {
         };
         let act = action.trim().to_ascii_lowercase();
         if act == "stand" || act == "stand_up" {
+            self.mcp_send(NetCommand::OneShotControl(aurora_net::control::STAND_UP))?;
             self.world.agent.seated = false;
             self.world.agent.ground_sit = false;
-            self.send(NetCommand::OneShotControl(aurora_net::control::STAND_UP));
             return Ok(ViewerResponse::Json(json!({
                 "ok": true,
                 "action": "stand",
@@ -7652,11 +8447,11 @@ impl App {
             ));
         };
         let off = offset.map(Vec3::from_array).unwrap_or(Vec3::ZERO);
-        self.send(NetCommand::RequestSit {
+        self.mcp_send(NetCommand::RequestSit {
             handle,
             target,
             offset: off,
-        });
+        })?;
         Ok(ViewerResponse::Json(json!({
             "ok": true,
             "action": "sit",
@@ -7672,6 +8467,11 @@ impl App {
         }
         if let Some(lid) = object_local_id {
             let (idx, _) = self.resolve_prim_by_local_id(lid)?;
+            if self.world.rlva_locked_attachment(idx) {
+                return Err(McpError::PermissionDenied(
+                    "RLVa prevents inspecting locked attachment contents".into(),
+                ));
+            }
             let obj_uuid = self.world.objects.get(idx).unwrap().full_id;
             let Some(meta) = self.task_notecard_item(obj_uuid, item_id) else {
                 return Err(McpError::InvalidParams(format!(
@@ -7713,6 +8513,9 @@ impl App {
             };
         }
 
+        if self.world.rlva.has("showinv") {
+            return Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into()));
+        }
         let Some(item) = self.world.inventory.items.get(&item_id) else {
             return Err(McpError::InvalidParams(format!("Inventory notecard {item_id} not found")));
         };
@@ -7785,6 +8588,14 @@ impl App {
         body: &str,
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
+        if self.world.rlva.has("viewnote") {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @viewnote prevents editing notecards".into())));
+            return;
+        }
+        if object_local_id.is_none() && self.world.rlva.has("showinv") {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied("RLVa @showinv prevents accessing inventory".into())));
+            return;
+        }
         let encoded = match aurora_net::inventory::notecard::Notecard::default().encode(body) {
             Ok(data) => data,
             Err(err) => {
@@ -7817,6 +8628,12 @@ impl App {
                 let _ = reply_tx.send(Err(e));
                 return;
             }
+            if self.world.rlva_contents_locked(idx) || self.world.rlva_locked_attachment(idx) {
+                let _ = reply_tx.send(Err(McpError::PermissionDenied(
+                    "RLVa locks this object's contents against edits".into(),
+                )));
+                return;
+            }
             let obj_uuid = self.world.objects.get(idx).unwrap().full_id;
             if let Some(item_uuid) = item_id {
                 let Some(meta) = self.task_notecard_item(obj_uuid, item_uuid) else {
@@ -7834,6 +8651,16 @@ impl App {
                 }
                 let request = Uuid::new_v4();
                 let bytes = encoded.len();
+                if let Err(e) = self.mcp_send(NetCommand::SaveTaskNotecard {
+                    request,
+                    handle,
+                    object: obj_uuid,
+                    item: item_uuid,
+                    data: encoded,
+                }) {
+                    let _ = reply_tx.send(Err(e));
+                    return;
+                }
                 self.mcp_bridge.pending_notecard_saves.insert(
                     request,
                     PendingNotecardSave {
@@ -7845,16 +8672,26 @@ impl App {
                         reply_tx,
                     },
                 );
-                self.send(NetCommand::SaveTaskNotecard {
-                    request,
-                    handle,
-                    object: obj_uuid,
-                    item: item_uuid,
-                    data: encoded,
-                });
                 return;
             }
 
+            let probe_notecard = aurora_net::inventory::InvItem {
+                name: note_name.clone(),
+                asset_type: 7,
+                inv_type: 7,
+                creator: self.world.agent_id,
+                owner: self.world.agent_id,
+                base_mask: 0x7FFF_FFFF,
+                owner_mask: 0x7FFF_FFFF,
+                next_owner_mask: 0x7FFF_FFFF,
+                ..Default::default()
+            };
+            if let Err(reason) = crate::build::contents_drop::accepts(&self.world, idx, &probe_notecard) {
+                let _ = reply_tx.send(Err(McpError::PermissionDenied(format!(
+                    "Target object does not accept dropped notecards ({reason})"
+                ))));
+                return;
+            }
             let parent = match self.resolve_notecard_parent_folder(folder_id) {
                 Ok(p) => p,
                 Err(e) => {
@@ -7879,10 +8716,20 @@ impl App {
                 .unwrap_or_default();
             let request = Uuid::new_v4();
             let bytes = encoded.len();
+            if let Err(e) = self.mcp_send(NetCommand::CreateNotecardItem {
+                request,
+                parent,
+                name: note_name.clone(),
+                data: encoded,
+                permissions: None,
+            }) {
+                let _ = reply_tx.send(Err(e));
+                return;
+            }
             self.mcp_bridge.pending_notecard_creates.insert(
                 request,
                 PendingNotecardCreate {
-                    note_name: note_name.clone(),
+                    note_name,
                     bytes,
                     started_at: Instant::now(),
                     target_object: Some(PendingNotecardTaskTarget {
@@ -7893,13 +8740,6 @@ impl App {
                     reply_tx,
                 },
             );
-            self.send(NetCommand::CreateNotecardItem {
-                request,
-                parent,
-                name: note_name,
-                data: encoded,
-                permissions: None,
-            });
             return;
         }
 
@@ -7912,6 +8752,16 @@ impl App {
             }
             let request = Uuid::new_v4();
             let bytes = encoded.len();
+            if let Err(e) = self.mcp_send(NetCommand::SaveInventoryContent {
+                request,
+                item: item_uuid,
+                asset_type: 7, // LLAssetType::AT_NOTECARD
+                lua: false,
+                data: encoded,
+            }) {
+                let _ = reply_tx.send(Err(e));
+                return;
+            }
             self.mcp_bridge.pending_notecard_saves.insert(
                 request,
                 PendingNotecardSave {
@@ -7923,13 +8773,6 @@ impl App {
                     reply_tx,
                 },
             );
-            self.send(NetCommand::SaveInventoryContent {
-                request,
-                item: item_uuid,
-                asset_type: 7, // LLAssetType::AT_NOTECARD
-                lua: false,
-                data: encoded,
-            });
             return;
         }
 
@@ -7946,23 +8789,26 @@ impl App {
         };
         let request = Uuid::new_v4();
         let bytes = encoded.len();
+        if let Err(e) = self.mcp_send(NetCommand::CreateNotecardItem {
+            request,
+            parent,
+            name: note_name.clone(),
+            data: encoded,
+            permissions: None,
+        }) {
+            let _ = reply_tx.send(Err(e));
+            return;
+        }
         self.mcp_bridge.pending_notecard_creates.insert(
             request,
             PendingNotecardCreate {
-                note_name: note_name.clone(),
+                note_name,
                 bytes,
                 started_at: Instant::now(),
                 target_object: None,
                 reply_tx,
             },
         );
-        self.send(NetCommand::CreateNotecardItem {
-            request,
-            parent,
-            name: note_name,
-            data: encoded,
-            permissions: None,
-        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8027,6 +8873,45 @@ impl App {
         }
 
         let mut params = crate::build::particle_editor::Params::default();
+        if let Err(e) = (|| -> Result<(), McpError> {
+            if let Some(v) = start_color {
+                check_finite_arr(v, "start_color")?;
+            }
+            if let Some(v) = end_color {
+                check_finite_arr(v, "end_color")?;
+            }
+            if let Some(v) = start_scale {
+                check_finite_arr(v, "start_scale")?;
+            }
+            if let Some(v) = end_scale {
+                check_finite_arr(v, "end_scale")?;
+            }
+            if let Some(v) = particle_max_age {
+                check_finite_f32(v, "particle_max_age")?;
+            }
+            if let Some(v) = burst_rate {
+                check_finite_f32(v, "burst_rate")?;
+            }
+            if let Some(v) = burst_radius {
+                check_finite_f32(v, "burst_radius")?;
+            }
+            if let Some(v) = burst_speed_min {
+                check_finite_f32(v, "burst_speed_min")?;
+            }
+            if let Some(v) = burst_speed_max {
+                check_finite_f32(v, "burst_speed_max")?;
+            }
+            if let Some(v) = accel {
+                check_finite_arr(v, "accel")?;
+            }
+            if let Some(v) = omega {
+                check_finite_arr(v, "omega")?;
+            }
+            Ok(())
+        })() {
+            let _ = reply_tx.send(Err(e));
+            return;
+        }
         if let Some(pat) = pattern {
             params.pattern = match pat.trim().to_ascii_lowercase().as_str() {
                 "drop" => crate::build::particle_editor::Pattern::Drop,
@@ -8489,20 +9374,23 @@ impl App {
             "hover_up" => Ok(crate::own_motion::ANIM_HOVER_UP),
             "hover_down" => Ok(crate::own_motion::ANIM_HOVER_DOWN),
             "crouch" | "crouchwalk" => Ok(crate::own_motion::ANIM_CROUCHWALK),
-            "wave" => Ok(uuid::uuid!("25680455-83e9-74e3-3b48-18e3845ff8f2")),
-            "bow" => Ok(uuid::uuid!("02061033-0c4a-688a-9238-d06900f3408a")),
-            "clap" => Ok(uuid::uuid!("9b0c1c4e-8ac7-2996-6924-2c67b140637f")),
-            "cheer" => Ok(uuid::uuid!("0092c431-fe6c-5900-520b-04424683058a")),
-            "dance" | "dance1" => Ok(uuid::uuid!("b68a3d7c-deaa-21d1-6fc5-20e718092e78")),
-            "dance2" => Ok(uuid::uuid!("9286e616-1802-0e46-6440-9c114d335a20")),
-            "dance3" => Ok(uuid::uuid!("3004677b-0609-da32-f703-4923b4726a78")),
-            "dance4" => Ok(uuid::uuid!("992b0a10-ff9d-fc40-4217-19416550974b")),
-            "point" => Ok(uuid::uuid!("073dd57d-a2a6-932d-222e-1402a30de3e4")),
-            "shrug" => Ok(uuid::uuid!("7db00ced-350f-4524-7439-f9c3fb477215")),
-            "laugh" => Ok(uuid::uuid!("0370f5a1-79f4-aa44-965b-46fa8091e0a3")),
-            "cry" => Ok(uuid::uuid!("9204271c-a002-d60f-4bfb-6ecde737e29f")),
-            "kiss" => Ok(uuid::uuid!("1e8d9095-a24e-44d3-ab14-46accd63cb17")),
-            "type" | "typing" => Ok(uuid::uuid!("c541c4db-7e65-ced4-00c7-ff204e8f7d63")),
+            "sit" => Ok(uuid::uuid!("1a5fe8ac-a804-8a5d-7cbd-56bd83184568")),
+            "sit_ground" => Ok(crate::world::radar::ANIM_AGENT_SIT_GROUND),
+            // Built-in Second Life animation UUIDs from `gestures/builtins.rs` (llanimationstates.cpp).
+            "wave" | "hello" => Ok(Uuid::from_u128(0x9b29cd61c45b5689ded291756b8d76a9)),
+            "bow" => Ok(Uuid::from_u128(0x82e99230c90614034d9c3889dd98daba)),
+            "clap" => Ok(Uuid::from_u128(0x9b0c1c4e8ac77969149428c874c4f668)),
+            "cheer" | "fist_pump" => Ok(Uuid::from_u128(0x7db00ccdf380f3ee439d61968ec69c8a)),
+            "dance" | "dance1" => Ok(Uuid::from_u128(0xb68a3d7cde9efc87eec8543d787e5b0d)),
+            "dance2" => Ok(Uuid::from_u128(0x928cae18e31d76fd9cc92f55160ff818)),
+            "dance3" => Ok(Uuid::from_u128(0x3004777810ea1af768814db7a3a5a114)),
+            "dance4" => Ok(Uuid::from_u128(0x951469f4c7b2c8189deead7eea8c30b7)),
+            "point" | "point_you" => Ok(Uuid::from_u128(0x0ec952cca61efaa3b27894d1344f016de)),
+            "shrug" => Ok(Uuid::from_u128(0x70ea714f3a97d7421b01590a8fcd1db5)),
+            "laugh" => Ok(Uuid::from_u128(0x18b3a4b5b463bd48e4b671eaac76c515)),
+            "cry" => Ok(Uuid::from_u128(0x92624d3e1068f1aaa5ec8244585193ed)),
+            "kiss" => Ok(Uuid::from_u128(0x1e8d90cca84ee135884c7c82c8b03a14)),
+            "type" | "typing" => Ok(crate::world::radar::ANIM_AGENT_TYPE),
             other => Err(McpError::InvalidParams(format!(
                 "unknown animation name or invalid UUID: '{other}'"
             ))),
@@ -8608,9 +9496,10 @@ impl App {
         };
         let (is_estate_manager, _, is_parcel_owner, _, can_build, can_run_scripts) =
             self.mcp_parcel_rights(p.owner_id, p.group_id, p.flags);
+        let hide_loc = self.world.rlva.has("showloc");
         json!({
-            "local_id": p.local_id,
-            "name": p.name,
+            "local_id": if hide_loc { Value::Null } else { json!(p.local_id) },
+            "name": if hide_loc { self.world.rlva_parcel_label() } else { p.name.clone() },
             "can_build": can_build,
             "can_run_scripts": can_run_scripts,
             "can_manage_parcel": is_estate_manager || is_parcel_owner,
@@ -8633,14 +9522,19 @@ impl App {
         let (is_estate_manager, is_region_owner, is_parcel_owner, is_parcel_group_member, can_build, can_run_scripts) =
             self.mcp_parcel_rights(p.owner_id, p.group_id, p.flags);
 
-        let ground_height_at_avatar = self.world.ground_height(self.world.agent.position);
+        let hide_loc = self.world.rlva.has("showloc");
+        let ground_height_at_avatar = if hide_loc {
+            None
+        } else {
+            self.world.ground_height(self.world.agent.position)
+        };
 
         Ok(ViewerResponse::Json(json!({
-            "local_id": p.local_id,
-            "name": p.name,
-            "description": p.desc,
-            "owner_id": p.owner_id.to_string(),
-            "group_id": p.group_id.to_string(),
+            "local_id": if hide_loc { Value::Null } else { json!(p.local_id) },
+            "name": if hide_loc { self.world.rlva_parcel_label() } else { p.name.clone() },
+            "description": if hide_loc { String::new() } else { p.desc.clone() },
+            "owner_id": if hide_loc { Value::Null } else { json!(p.owner_id.to_string()) },
+            "group_id": if hide_loc { Value::Null } else { json!(p.group_id.to_string()) },
             "is_group_owned": p.is_group_owned,
             "is_parcel_owner": is_parcel_owner,
             "is_parcel_group_member": is_parcel_group_member,
@@ -8668,9 +9562,9 @@ impl App {
             "landing_type": p.landing_type,
             "landing_type_name": landing_type_name(p.landing_type),
             "see_avatars": p.see_avatars,
-            "user_location": [p.user_location.x, p.user_location.y, p.user_location.z],
-            "aabb_min": [p.aabb_min.x, p.aabb_min.y, p.aabb_min.z],
-            "aabb_max": [p.aabb_max.x, p.aabb_max.y, p.aabb_max.z],
+            "user_location": if hide_loc { Value::Null } else { json!([p.user_location.x, p.user_location.y, p.user_location.z]) },
+            "aabb_min": if hide_loc { Value::Null } else { json!([p.aabb_min.x, p.aabb_min.y, p.aabb_min.z]) },
+            "aabb_max": if hide_loc { Value::Null } else { json!([p.aabb_max.x, p.aabb_max.y, p.aabb_max.z]) },
         })))
     }
 
@@ -8883,7 +9777,7 @@ impl App {
         })))
     }
 
-    fn check_and_record_economy_spend(&mut self, amount: i32) -> Result<i32, McpError> {
+    pub(super) fn check_and_record_economy_spend(&mut self, amount: i32) -> Result<i32, McpError> {
         if amount <= 0 {
             return Err(McpError::InvalidParams("amount must be greater than 0".into()));
         }
@@ -9042,17 +9936,21 @@ impl App {
             if filter_online && !friend.online {
                 continue;
             }
-            let name = self
-                .world
-                .social
-                .names
-                .get(&friend.id)
-                .cloned()
-                .or_else(|| self.world.social.avatar_names.complete(&friend.id))
-                .unwrap_or_else(|| friend.id.to_string());
+            let can_name = self.world.rlva_can_name(friend.id);
+            let name = if can_name {
+                self.world
+                    .social
+                    .names
+                    .get(&friend.id)
+                    .cloned()
+                    .or_else(|| self.world.social.avatar_names.complete(&friend.id))
+                    .unwrap_or_else(|| friend.id.to_string())
+            } else {
+                self.world.rlva_name_unless_hidden(friend.id)
+            };
 
             friends_vec.push(json!({
-                "avatar_uuid": friend.id.to_string(),
+                "avatar_uuid": if can_name { friend.id.to_string() } else { Uuid::nil().to_string() },
                 "name": name,
                 "online": friend.online,
                 "rights_given": friend.rights_given,
@@ -9274,24 +10172,34 @@ impl App {
     }
 
     fn handle_mcp_voice_participants_list(&self) -> Result<ViewerResponse, McpError> {
+        if self.world.rlva.has("shownearby") {
+            return Err(McpError::PermissionDenied(
+                "RLVa @shownearby prevents listing nearby voice participants".into(),
+            ));
+        }
         let participants = self.voice.participants();
         let mut list = Vec::new();
 
         for p in participants {
-            let name = self
-                .world
-                .social
-                .names
-                .get(&p.agent_id)
-                .cloned()
-                .or_else(|| self.world.social.avatar_names.complete(&p.agent_id))
-                .unwrap_or_else(|| p.agent_id.to_string());
+            let is_self = p.agent_id == self.world.agent_id;
+            let can_name = is_self || self.world.rlva_can_name(p.agent_id);
+            let name = if can_name {
+                self.world
+                    .social
+                    .names
+                    .get(&p.agent_id)
+                    .cloned()
+                    .or_else(|| self.world.social.avatar_names.complete(&p.agent_id))
+                    .unwrap_or_else(|| p.agent_id.to_string())
+            } else {
+                self.world.rlva_name_unless_hidden(p.agent_id)
+            };
 
             let user_volume = self.world.calls.volume(&p.agent_id);
             let user_muted = self.voice.is_muted(&p.agent_id);
 
             list.push(json!({
-                "avatar_uuid": p.agent_id.to_string(),
+                "avatar_uuid": if can_name { p.agent_id.to_string() } else { Uuid::nil().to_string() },
                 "name": name,
                 "speaking": p.speaking,
                 "level": p.level,
@@ -9703,27 +10611,34 @@ mod tests {
         let (tx, _rx) = oneshot::channel();
         let mut known = HashSet::new();
         known.insert(10);
+        let region: aurora_net::RegionHandle = 1;
 
-        mgr.register_rez([128.0, 128.0, 25.0], Some("MCP Cube".into()), known, tx);
+        mgr.register_rez(region, [128.0, 128.0, 25.0], Some("MCP Cube".into()), known, tx);
 
+        // Wrong region should never match
+        assert!(mgr.try_match_candidate(2, 12, Uuid::new_v4(), [128.1, 127.9, 25.0]).is_none());
         // Known local_id 10 should not match even at the exact position
-        assert!(mgr.try_match_candidate(10, Uuid::new_v4(), [128.0, 128.0, 25.0]).is_none());
+        assert!(mgr.try_match_candidate(region, 10, Uuid::new_v4(), [128.0, 128.0, 25.0]).is_none());
         // Far away new prim should not match
-        assert!(mgr.try_match_candidate(11, Uuid::new_v4(), [135.0, 128.0, 25.0]).is_none());
+        assert!(mgr.try_match_candidate(region, 11, Uuid::new_v4(), [135.0, 128.0, 25.0]).is_none());
         // Nearby new prim within 0.5m should match
-        let matched = mgr.try_match_candidate(12, Uuid::new_v4(), [128.1, 127.9, 25.0]);
+        let matched = mgr.try_match_candidate(region, 12, Uuid::new_v4(), [128.1, 127.9, 25.0]);
         assert!(matched.is_some());
         assert_eq!(matched.unwrap().0.as_deref(), Some("MCP Cube"));
     }
 
     #[test]
     fn animation_uuid_resolution_and_defaults() {
-        let wave = uuid::uuid!("25680455-83e9-74e3-3b48-18e3845ff8f2");
+        let wave = Uuid::from_u128(0x9b29cd61c45b5689ded291756b8d76a9);
         let stand = crate::own_motion::ANIM_STAND;
         let walk = crate::own_motion::ANIM_WALK;
         assert_eq!(walk, uuid::uuid!("6ed24bd8-91aa-4b12-ccc7-c97c857ab4e0"));
         assert_eq!(stand, uuid::uuid!("2408fe9e-df1d-1d7d-f4ff-1384fa7b350f"));
         assert_ne!(wave, stand);
+        assert!(crate::gestures::builtins::ANIMATIONS.iter().any(|(_, id)| *id == wave));
+        assert!(super::glob_match("/main_view/*/upload", "/main_view/floater/upload"));
+        assert!(super::glob_match("btn_?", "btn_1"));
+        assert!(!super::glob_match("btn_?", "btn_12"));
     }
 
     #[test]
@@ -10231,6 +11146,7 @@ mod tests {
         for _ in 0..super::MAX_PENDING_PER_QUEUE {
             let (tx, _rx) = oneshot::channel();
             bridge.pending_radar.push_back(super::PendingRadar {
+                region: Some(1),
                 max_radius_m: 64.0,
                 root_only: true,
                 name_filter: None,
@@ -10248,17 +11164,18 @@ mod tests {
         let mut mgr = super::BuildTransactionManager::default();
         let (tx1, _rx1) = oneshot::channel();
         let (tx2, _rx2) = oneshot::channel();
-        mgr.register_rez([10.0, 20.0, 25.0], Some("A".into()), HashSet::new(), tx1);
-        mgr.register_rez([10.0, 20.0, 25.0], Some("B".into()), HashSet::new(), tx2);
+        let region: aurora_net::RegionHandle = 1;
+        mgr.register_rez(region, [10.0, 20.0, 25.0], Some("A".into()), HashSet::new(), tx1);
+        mgr.register_rez(region, [10.0, 20.0, 25.0], Some("B".into()), HashSet::new(), tx2);
 
-        let first = mgr.try_match_candidate(101, Uuid::new_v4(), [10.0, 20.0, 25.0]);
+        let first = mgr.try_match_candidate(region, 101, Uuid::new_v4(), [10.0, 20.0, 25.0]);
         assert!(first.is_some());
         assert_eq!(first.unwrap().0.as_deref(), Some("A"));
 
         // Same local_id must NOT satisfy the second overlapping rez request.
-        assert!(mgr.try_match_candidate(101, Uuid::new_v4(), [10.0, 20.0, 25.0]).is_none());
+        assert!(mgr.try_match_candidate(region, 101, Uuid::new_v4(), [10.0, 20.0, 25.0]).is_none());
 
-        let second = mgr.try_match_candidate(102, Uuid::new_v4(), [10.0, 20.0, 25.0]);
+        let second = mgr.try_match_candidate(region, 102, Uuid::new_v4(), [10.0, 20.0, 25.0]);
         assert!(second.is_some());
         assert_eq!(second.unwrap().0.as_deref(), Some("B"));
         assert!(mgr.claimed_local_ids.is_empty(), "claims clear once pending_rez drains");
@@ -10308,6 +11225,7 @@ mod tests {
             include_ui: false,
             include_hud: false,
             dispatched_to_renderer: false,
+            dispatched_at: None,
             reply_tx: tx,
         });
         assert_eq!(bridge.mcp_capture_hud_override(), None);
@@ -10315,5 +11233,50 @@ mod tests {
         assert_eq!(bridge.mcp_capture_hud_override(), Some(false));
         bridge.pending_captures.front_mut().unwrap().include_hud = true;
         assert_eq!(bridge.mcp_capture_hud_override(), Some(true));
+    }
+
+    #[test]
+    fn world_arrival_preserves_teleport_flag_after_apply_clears_teleporting() {
+        let mut w = World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        let handle = 0x1000_0000_u64;
+        // Initial login arrival sets `arrived_once = true` without being a teleport.
+        let _ = w.apply(NetEvent::AgentMovementComplete {
+            handle,
+            position: Vec3::new(128.0, 128.0, 25.0),
+            look_at: Vec3::X,
+        });
+        assert!(!w.last_arrival_was_teleport);
+
+        w.teleporting = true;
+        let _ = w.apply(NetEvent::AgentMovementComplete {
+            handle,
+            position: Vec3::new(128.0, 128.0, 25.0),
+            look_at: Vec3::X,
+        });
+        assert!(!w.teleporting, "World::apply clears teleporting");
+        assert!(
+            w.last_arrival_was_teleport,
+            "last_arrival_was_teleport must survive World::apply so MCP correlates active_teleport_op"
+        );
+
+        // Incidental region crossing (neither teleporting nor TeleportLocal) must clear it.
+        let _ = w.apply(NetEvent::AgentMovementComplete {
+            handle,
+            position: Vec3::new(129.0, 128.0, 25.0),
+            look_at: Vec3::X,
+        });
+        assert!(
+            !w.last_arrival_was_teleport,
+            "incidental crossing must not be treated as a teleport arrival"
+        );
+
+        // Local teleport sets last_arrival_was_teleport as well.
+        let _ = w.apply(NetEvent::TeleportLocal { flying: false });
+        let _ = w.apply(NetEvent::AgentMovementComplete {
+            handle,
+            position: Vec3::new(64.0, 64.0, 30.0),
+            look_at: Vec3::X,
+        });
+        assert!(w.last_arrival_was_teleport);
     }
 }

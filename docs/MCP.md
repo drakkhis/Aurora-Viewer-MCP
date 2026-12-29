@@ -55,7 +55,7 @@ flowchart LR
     - *RLVa Protocol Execution (1):* `rlva_execute` (runs internal RLVa commands like `@version`, `@getstatus`, `@sit`).
     - *Settings & Camera (3):* `settings_query`, `settings_set`, `camera_control`.
     - *Bento IK Poser (3):* `poser_inspect` (inspects 359 bones), `poser_set_bones` (Euler overrides with automatic rollback), `poser_reset`.
-    - *Vision & Viewport Capture (1):* `viewport_capture` (`color_rgb` and `depth_normalized` with Kaolin/Three.js-ready calibration).
+    - *Vision & Viewport Capture (1):* `viewport_capture` (`ColorRgb` and `DepthApprox` with Kaolin/Three.js-ready calibration; rendered `DepthNormalized` is unimplemented and returns `NotImplemented`).
     - *Inventory, Offers, Organization & Appearance (12):* `inventory_browse`, `inventory_rez_object`, `inventory_offers`, `inventory_offer_respond`, `give_inventory`, `inventory_delete`, `inventory_create_folder`, `inventory_move`, `inventory_rename`, `inventory_copy` (copies and inventory links), `appearance_get_worn`, `appearance_mutate` (serialized COF queue).
     - *Task Contents & Prompts (8):* `object_contents`, `object_copy_contents_to_inventory`, `object_set_permissions`, `task_item_permissions`, `task_item_remove`, `task_item_add`, `task_notecard_write`, `script_prompts` / `script_prompt_respond`.
     - *Asset Pipeline & LiveMesh (2):* `asset_upload` (stage/quote/upload/clear with `include_textures`, `include_skin_weights`, `include_joint_positions`, `lock_scale`, and `entry_ids`, plus `viewer_call` `Aurora.Imports.set_mesh_options`), `livemesh_control` (headless streaming of LODs and textures directly into the importer).

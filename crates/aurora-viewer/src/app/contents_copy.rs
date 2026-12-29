@@ -313,6 +313,10 @@ impl App {
                 let Some(idx) = self.world.objects.index_of_uuid(&object) else {
                     return;
                 };
+                if ids.iter().any(|id| self.mcp_bridge.is_inventory_item_reserved(id)) {
+                    self.contents_copy_alert("Item is reserved by an in-flight replacement".into());
+                    return;
+                }
                 match crate::build::contents_drop::plan(&self.world, &ids, idx, ctrl, crate::build::contents_drop::Target::Panel) {
                     Ok(drops) => {
                         self.build.drop_inventory(&mut self.world, idx, drops);

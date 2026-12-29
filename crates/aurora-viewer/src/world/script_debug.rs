@@ -38,6 +38,8 @@ const CHANNEL_PER_SECOND: f32 = 1.0;
 #[derive(Default)]
 pub struct Messages {
     pub lines: VecDeque<ChatLine>,
+    /// Monotonic count of lines pushed into `lines` (survives 500-line ring eviction).
+    pub pushed: u64,
     /// Bumped by a line that opens the window.
     pub opens: u64,
     pub owner_say: bool,
@@ -80,6 +82,7 @@ impl Messages {
             speaker: Default::default(),
             private_history: false,
         });
+        self.pushed = self.pushed.wrapping_add(1);
         let error = message.chat_type == ChatType::Debug;
         if error && let Some(channel) = self.channel {
             self.queue_for_channel(channel, &message.from_name, &message.message, now);

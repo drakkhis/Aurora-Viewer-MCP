@@ -485,6 +485,34 @@ impl App {
             self.inventory_ui.consume_clipboard = false;
             return false;
         }
+        if !self.mcp_bridge.reserved_inventory_items.is_empty() {
+            let mut blocked_ids = self.mcp_bridge.reserved_inventory_items.clone();
+            let inv = &self.world.inventory;
+            for &res_id in &self.mcp_bridge.reserved_inventory_items {
+                let mut cur = inv.items.get(&res_id).map(|i| i.parent);
+                let mut hops = 0usize;
+                while let Some(folder_id) = cur {
+                    if folder_id.is_nil() || !blocked_ids.insert(folder_id) || hops >= 64 {
+                        break;
+                    }
+                    cur = inv.folders.get(&folder_id).map(|f| f.info.parent);
+                    hops += 1;
+                }
+            }
+            let touches_reserved = change.removed.iter().any(|id| blocked_ids.contains(id))
+                || change.copies.iter().any(|c| blocked_ids.contains(&c.item))
+                || change.operations.iter().any(|op| match op {
+                    aurora_net::inventory::operations::Operation::Delete { id, .. }
+                    | aurora_net::inventory::operations::Operation::Patch { id, .. }
+                    | aurora_net::inventory::operations::Operation::Purge(id) => blocked_ids.contains(id),
+                    _ => false,
+                });
+            if touches_reserved {
+                self.inventory_pane(editor).message =
+                    "Wait for the active task-contents replacement to finish before modifying this item.".into();
+                return false;
+            }
+        }
         if crate::world::appearance::cof(&self.world.inventory).is_some_and(|id| change.refresh.contains(&id))
             && self.appearance_ui.pending.is_some()
         {
@@ -629,6 +657,18 @@ impl App {
         editor: Uuid,
         places_folder: Option<Uuid>,
     ) -> bool {
+        if !self.mcp_bridge.reserved_inventory_items.is_empty() {
+            let touches_reserved = change.removed.iter().any(|id| self.mcp_bridge.is_inventory_item_reserved(id))
+                || change.operations.iter().any(|op| match op {
+                    aurora_net::inventory::operations::Operation::Patch { id, .. }
+                    | aurora_net::inventory::operations::Operation::Delete { id, .. }
+                    | aurora_net::inventory::operations::Operation::Purge(id) => self.mcp_bridge.is_inventory_item_reserved(id),
+                    _ => false,
+                });
+            if touches_reserved {
+                return false;
+            }
+        }
         // the clipboard is shared by both panes: the main window holds it
         let cut = std::mem::take(&mut self.inventory_ui.consume_clipboard);
         if let Some(change) = self

@@ -253,11 +253,25 @@ fn main() -> anyhow::Result<()> {
     }
     #[cfg(windows)]
     if cli::get().headless {
-        // SAFETY: AttachConsole(ATTACH_PARENT_PROCESS) is a Win32 FFI call taking a
-        // constant sentinel DWORD with no pointers; failure is harmless when launched
-        // without a parent console.
+        // SAFETY: Querying/restoring Win32 standard handles around AttachConsole
+        // preserves pre-existing redirected stdout/stderr pipes or files while
+        // still attaching unredirected handles to the parent console.
         unsafe {
-            windows_sys::Win32::System::Console::AttachConsole(u32::MAX);
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+            use windows_sys::Win32::System::Console::{AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+            let saved_out = GetStdHandle(STD_OUTPUT_HANDLE);
+            let out_redirected = !saved_out.is_null() && saved_out != INVALID_HANDLE_VALUE && GetFileType(saved_out) != FILE_TYPE_UNKNOWN;
+            let saved_err = GetStdHandle(STD_ERROR_HANDLE);
+            let err_redirected = !saved_err.is_null() && saved_err != INVALID_HANDLE_VALUE && GetFileType(saved_err) != FILE_TYPE_UNKNOWN;
+            if AttachConsole(u32::MAX) != 0 {
+                if out_redirected {
+                    SetStdHandle(STD_OUTPUT_HANDLE, saved_out);
+                }
+                if err_redirected {
+                    SetStdHandle(STD_ERROR_HANDLE, saved_err);
+                }
+            }
         }
     }
     // Linux: the menu entry and the icon the window's app_id points to,
@@ -520,14 +534,21 @@ fn ctrlc_handler(
             if !ptr.is_null() {
                 // SAFETY: `STATE` holds a leaked `Box<CtrlState>` valid for the process lifetime.
                 let state = unsafe { &*ptr };
-                if ctrl_type == windows_sys::Win32::System::Console::CTRL_CLOSE_EVENT {
+                let closing = matches!(
+                    ctrl_type,
+                    windows_sys::Win32::System::Console::CTRL_CLOSE_EVENT
+                        | windows_sys::Win32::System::Console::CTRL_LOGOFF_EVENT
+                        | windows_sys::Win32::System::Console::CTRL_SHUTDOWN_EVENT
+                );
+                if closing {
                     state.console_closing.store(true, Ordering::SeqCst);
                 }
                 state.running.store(false, Ordering::SeqCst);
-                if ctrl_type == windows_sys::Win32::System::Console::CTRL_CLOSE_EVENT {
-                    // Returning TRUE from CTRL_CLOSE_EVENT allows Windows to terminate
-                    // the process immediately; wait within a bounded deadline for the
-                    // main thread to finish logout, cache flush, and pending saves.
+                if closing {
+                    // Returning TRUE from close/logoff/shutdown allows Windows to
+                    // terminate the process immediately; wait within a bounded
+                    // deadline for the main thread to finish logout, cache flush,
+                    // and pending saves.
                     let (lock, cv) = &*state.cleanup_done;
                     if let Ok(guard) = lock.lock() {
                         let _ = cv.wait_timeout_while(guard, std::time::Duration::from_millis(4500), |done| !*done);

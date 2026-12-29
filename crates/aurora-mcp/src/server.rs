@@ -536,7 +536,9 @@ async fn handle_http_connection(
         let method = parts[0].to_ascii_uppercase();
         let path = parts[1].to_owned();
 
-        let mut content_length = 0usize;
+        let mut content_length: Option<usize> = None;
+        let mut invalid_content_length = false;
+        let mut has_transfer_encoding = false;
         let mut wants_sse = false;
         let mut client_keep_alive = false;
         let mut host_header: Option<String> = None;
@@ -544,7 +546,9 @@ async fn handle_http_connection(
         let mut auth_header: Option<String> = None;
         let mut content_type: Option<String> = None;
         let mut header_session_id: Option<String> = None;
+        let mut invalid_session_header = false;
         let mut last_event_id: Option<u64> = None;
+        let mut client_instance_id: Option<String> = None;
         let mut header_count = 0usize;
         loop {
             let line = match tokio::time::timeout(HTTP_IO_TIMEOUT, read_line_limited(&mut reader, MAX_HTTP_LINE_BYTES)).await {
@@ -582,7 +586,22 @@ async fn handle_http_connection(
                 let k = k.trim().to_ascii_lowercase();
                 let v = v.trim();
                 if k == "content-length" {
-                    content_length = v.parse::<usize>().unwrap_or(0);
+                    if !v.is_empty()
+                        && v.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(parsed) = v.parse::<usize>()
+                    {
+                        if let Some(prev) = content_length
+                            && prev != parsed
+                        {
+                            invalid_content_length = true;
+                        } else {
+                            content_length = Some(parsed);
+                        }
+                    } else {
+                        invalid_content_length = true;
+                    }
+                } else if k == "transfer-encoding" {
+                    has_transfer_encoding = true;
                 } else if k == "accept" && v.contains("text/event-stream") {
                     wants_sse = true;
                 } else if k == "connection" {
@@ -595,10 +614,16 @@ async fn handle_http_connection(
                     auth_header = Some(v.to_owned());
                 } else if k == "content-type" {
                     content_type = Some(v.to_ascii_lowercase());
-                } else if k == "mcp-session-id" && is_valid_session_id(v) {
-                    header_session_id = Some(v.to_owned());
+                } else if k == "mcp-session-id" {
+                    if is_valid_session_id(v) {
+                        header_session_id = Some(v.to_owned());
+                    } else {
+                        invalid_session_header = true;
+                    }
                 } else if k == "last-event-id" {
                     last_event_id = v.parse::<u64>().ok();
+                } else if k == "x-aurora-instance-id" && is_valid_session_id(v) {
+                    client_instance_id = Some(v.to_owned());
                 }
             }
         }
@@ -658,6 +683,28 @@ async fn handle_http_connection(
                 "401 Unauthorized",
                 "application/json",
                 b"{\"error\":\"unauthorized\"}",
+                false,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        if invalid_content_length || has_transfer_encoding {
+            let msg: &[u8] = if has_transfer_encoding {
+                b"{\"error\":\"Transfer-Encoding is not supported; send explicit Content-Length\"}"
+            } else {
+                b"{\"error\":\"malformed or conflicting Content-Length header\"}"
+            };
+            write_http_response(reader.get_mut(), "400 Bad Request", "application/json", msg, false).await?;
+            return Ok(());
+        }
+
+        if invalid_session_header {
+            write_http_response(
+                reader.get_mut(),
+                "400 Bad Request",
+                "application/json",
+                b"{\"error\":\"malformed Mcp-Session-Id header\"}",
                 false,
             )
             .await?;
@@ -727,7 +774,19 @@ async fn handle_http_connection(
 
             let stream = reader.into_inner();
             let (mut rd, mut wr) = stream.into_split();
-            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+            let instance_id = router.events.instance_id();
+            // If the client sent a cursor from a prior viewer instance (mismatched
+            // instance ID or sequence ahead of this fresh EventBus), reset the
+            // replay cursor to 0 so events from this new instance are not skipped.
+            if last_event_id.is_some()
+                && (client_instance_id.as_deref().is_some_and(|cid| cid != instance_id)
+                    || last_event_id.is_some_and(|last| last > router.events.last_seq()))
+            {
+                last_event_id = Some(0);
+            }
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Aurora-Instance-Id: {instance_id}\r\nConnection: keep-alive\r\n\r\n"
+            );
             if tokio::time::timeout(HTTP_IO_TIMEOUT, wr.write_all(headers.as_bytes()))
                 .await
                 .map_or(true, |r| r.is_err())
@@ -801,6 +860,9 @@ async fn handle_http_connection(
             let mut min_live_seq = last_event_id.unwrap_or(live_seq);
             if let Some(after_seq) = last_event_id {
                 for ev in router.events.replay_after(after_seq, crate::events::MAX_EVENTS_BUFFER) {
+                    if router.events.is_session_terminated(&eff_session) {
+                        return Ok(());
+                    }
                     min_live_seq = min_live_seq.max(ev.seq);
                     if !emit_sse_event(&mut wr, &router, &eff_session, explicit_sources.as_deref(), &ev).await {
                         return Ok(());
@@ -814,6 +876,9 @@ async fn handle_http_connection(
             let mut peer_buf = [0u8; 64];
 
             loop {
+                if router.events.is_session_terminated(&eff_session) {
+                    break;
+                }
                 tokio::select! {
                     read_res = rd.read(&mut peer_buf) => {
                         match read_res {
@@ -822,6 +887,9 @@ async fn handle_http_connection(
                         }
                     }
                     _ = heartbeat.tick() => {
+                        if router.events.is_session_terminated(&eff_session) {
+                            break;
+                        }
                         router.events.touch_session(&eff_session);
                         if !write_sse_bytes(&mut wr, b": ping\n\n").await {
                             break;
@@ -840,6 +908,9 @@ async fn handle_http_connection(
                     }
                     recv_res = rx.recv() => match recv_res {
                         Ok(ev) => {
+                            if router.events.is_session_terminated(&eff_session) {
+                                break;
+                            }
                             if ev.seq <= min_live_seq {
                                 continue;
                             }
@@ -850,6 +921,9 @@ async fn handle_http_connection(
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             for ev in router.events.replay_after(min_live_seq, crate::events::MAX_EVENTS_BUFFER) {
+                                if router.events.is_session_terminated(&eff_session) {
+                                    return Ok(());
+                                }
                                 if ev.seq <= min_live_seq {
                                     continue;
                                 }
@@ -880,6 +954,7 @@ async fn handle_http_connection(
                 .await?;
                 return Ok(());
             }
+            let content_length = content_length.unwrap_or(0);
             if content_length > MAX_HTTP_BODY_BYTES {
                 write_http_response(
                     reader.get_mut(),
@@ -908,6 +983,14 @@ async fn handle_http_connection(
                     return Ok(());
                 }
             };
+
+            if let Value::Array(batch) = &parsed
+                && batch.is_empty()
+            {
+                let err_body = serde_json::to_vec(&jsonrpc_error(Value::Null, -32600, "empty JSON-RPC batch")).unwrap_or_default();
+                write_http_response(reader.get_mut(), "400 Bad Request", "application/json", &err_body, false).await?;
+                return Ok(());
+            }
 
             if let Value::Array(batch) = &parsed
                 && batch.len() > MAX_BATCH_SIZE
@@ -1990,5 +2073,101 @@ mod tests {
         get.read_to_end(&mut get_resp).await.unwrap();
         let get_str = String::from_utf8_lossy(&get_resp);
         assert!(get_str.starts_with("HTTP/1.1 404"), "terminated session GET must 404: {get_str}");
+    }
+
+    #[tokio::test]
+    async fn sse_ignores_stale_last_event_id_when_instance_id_changes() {
+        let (tx, _rx) = create_bridge_channels();
+        let handle = spawn_server(&tokio::runtime::Handle::current(), tx, Some(0)).expect("spawn server");
+        let addr = handle.bind_addr;
+        let auth = handle
+            .auth_token
+            .as_deref()
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+
+        handle.events.publish("nav", "FreshEvent", json!({ "ok": true }));
+
+        let mut sse = TcpStream::connect(addr).await.expect("connect sse");
+        let req = format!(
+            "GET /sse?sources=nav HTTP/1.1\r\nHost: {addr}\r\n{auth}Last-Event-ID: 99999\r\nX-Aurora-Instance-Id: old-viewer-instance\r\n\r\n"
+        );
+        sse.write_all(req.as_bytes()).await.unwrap();
+
+        let mut text = String::new();
+        let mut buf = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !text.contains("\"FreshEvent\"") {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for FreshEvent replay: {text}");
+            let n = tokio::time::timeout(rem, sse.read(&mut buf))
+                .await
+                .expect("read timeout")
+                .expect("read ok");
+            assert!(n > 0);
+            text.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        assert!(
+            text.to_ascii_lowercase().contains("x-aurora-instance-id:"),
+            "SSE response must emit X-Aurora-Instance-Id header: {text}"
+        );
+
+        // External SSE clients without X-Aurora-Instance-Id also recover when
+        // Last-Event-ID is ahead of the fresh server's sequence.
+        let mut sse2 = TcpStream::connect(addr).await.expect("connect sse2");
+        let req2 = format!("GET /sse?sources=nav HTTP/1.1\r\nHost: {addr}\r\n{auth}Last-Event-ID: 99999\r\n\r\n");
+        sse2.write_all(req2.as_bytes()).await.unwrap();
+        let mut text2 = String::new();
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !text2.contains("\"FreshEvent\"") {
+            let rem = deadline2.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for FreshEvent replay (seq regress): {text2}");
+            let n = tokio::time::timeout(rem, sse2.read(&mut buf))
+                .await
+                .expect("read timeout")
+                .expect("read ok");
+            assert!(n > 0);
+            text2.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_session_id_header_returns_400() {
+        let (tx, _rx) = create_bridge_channels();
+        let handle = spawn_server(&tokio::runtime::Handle::current(), tx, Some(0)).expect("spawn server");
+        let addr = handle.bind_addr;
+        let token = handle.auth_token.clone();
+
+        let ping = serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })).unwrap();
+        let (head, body) = post_raw_with_headers(addr, token.as_deref(), Some("bad session!"), "application/json", &ping).await;
+        assert!(head.contains("400"), "expected 400 Bad Request, got {head}: {body}");
+
+        // Empty JSON-RPC batch `[]` must be rejected with 400 and -32600.
+        let (empty_head, empty_body) = post_raw(addr, token.as_deref(), "application/json", b"[]").await;
+        assert!(
+            empty_head.contains("400"),
+            "expected 400 for empty batch, got {empty_head}: {empty_body}"
+        );
+        let empty_rpc: Value = serde_json::from_str(&empty_body).unwrap();
+        assert_eq!(empty_rpc["error"]["code"], json!(-32600));
+
+        // Malformed Content-Length and Transfer-Encoding must be rejected with 400.
+        let auth = token
+            .as_deref()
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        for bad_req in [
+            format!("POST /mcp HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: abc\r\n\r\n{{}}"),
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            ),
+        ] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(bad_req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut resp)).await;
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.starts_with("HTTP/1.1 400"), "expected 400, got: {text}");
+        }
     }
 }

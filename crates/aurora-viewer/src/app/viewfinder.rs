@@ -122,9 +122,6 @@ impl App {
     /// what the photo will hold; none while the Director's track plays
     /// with "Hide HUDs" (a HUD locked by RLVa still shows).
     pub(super) fn huds_shown(&self) -> bool {
-        if let Some(override_hud) = self.mcp_capture_hud_override() {
-            return override_hud;
-        }
         (self.huds_wanted() || self.world.rlva_has_locked_hud())
             && (!self.viewfinder_on() || self.settings.snapshot.huds)
             && !self.director_hides_huds()
@@ -291,6 +288,7 @@ impl App {
             v.ae_lock = false;
             v.countdown = None;
             v.pad = Default::default();
+            v.dock_menu = None;
             if v.menu || v.help || v.drawer || v.presets || v.light || v.pressed || v.pick.is_some() {
                 v.menu = false;
                 v.help = false;
@@ -721,7 +719,7 @@ impl App {
         // it has closed what covers the picture
         if self.photo_editing() {
             let v = &mut self.snapshots.vf;
-            return std::mem::take(&mut v.menu) | std::mem::take(&mut v.help);
+            return v.dock_menu.take().is_some() | std::mem::take(&mut v.menu) | std::mem::take(&mut v.help);
         }
         let poser_owns = self.ik_editor.open && self.ik_editor.poser_owns_pointer();
         // not over the part a poser's Ctrl + click opens (nor a handle):
@@ -738,6 +736,9 @@ impl App {
             return true;
         }
         let v = &mut self.snapshots.vf;
+        if v.dock_menu.take().is_some() {
+            return true;
+        }
         if v.menu || v.help {
             v.menu = false;
             v.help = false;
@@ -1113,7 +1114,12 @@ impl App {
     pub(super) fn photo_windows_room(&self, ctx: &egui::Context) {
         let screen = ctx.content_rect();
         let room = if self.viewfinder_on() {
-            crate::ui::viewfinder::windows_room(screen, self.photo_inventory_facts().button())
+            crate::ui::viewfinder::windows_room(
+                screen,
+                &self.settings.snapshot.viewfinder,
+                self.photo_inventory_facts().button(),
+                self.photo_edit_button(),
+            )
         } else {
             screen
         };
@@ -1349,6 +1355,7 @@ impl App {
                 }
                 Out::Inventory => self.photo_inventory_toggle(),
                 Out::Edit => self.photo_edit_toggle(),
+                Out::LightSettings => self.light_settings(),
                 Out::Reel(a) => self.photo_reel_action(a, renderer),
                 Out::Exit => self.panels.snapshot = false,
             }

@@ -223,12 +223,12 @@ pub fn rate_bucket_for(req: &ViewerRequest) -> Option<RateBucket> {
     match req {
         ViewerRequest::CommsSend { target_uuid: None, .. } => Some(RateBucket::Chat),
         ViewerRequest::CommsSend { target_uuid: Some(_), .. } => Some(RateBucket::Im),
-        ViewerRequest::ImSessionSend { action, .. } if !action.eq_ignore_ascii_case("leave") => Some(RateBucket::Im),
+        ViewerRequest::ImSessionSend { action, .. } if !action.trim().eq_ignore_ascii_case("leave") => Some(RateBucket::Im),
         ViewerRequest::NavTeleport { .. }
         | ViewerRequest::TeleportOffer { .. }
         | ViewerRequest::TeleportLandmark { .. }
         | ViewerRequest::TeleportHome { .. } => Some(RateBucket::Teleport),
-        ViewerRequest::UiInvokeMenu { name } if name.eq_ignore_ascii_case("world.teleport_home") => Some(RateBucket::Teleport),
+        ViewerRequest::UiInvokeMenu { name } if name.trim().eq_ignore_ascii_case("world.teleport_home") => Some(RateBucket::Teleport),
         ViewerRequest::PrimRezNew { .. } | ViewerRequest::InventoryRezObject { .. } | ViewerRequest::PrimDuplicate { .. } => {
             Some(RateBucket::Rez)
         }
@@ -237,7 +237,9 @@ pub fn rate_bucket_for(req: &ViewerRequest) -> Option<RateBucket> {
         | ViewerRequest::ParcelAccessListModify { .. }
         | ViewerRequest::ParcelSetMusic { .. }
         | ViewerRequest::ParcelSetProperties { .. } => Some(RateBucket::ParcelAdmin),
-        ViewerRequest::EconomyPayAvatar { .. } | ViewerRequest::EconomyPayObject { .. } => Some(RateBucket::Payment),
+        ViewerRequest::EconomyPayAvatar { .. }
+        | ViewerRequest::EconomyPayObject { .. }
+        | ViewerRequest::SocialOfferRespond { accept: true, .. } => Some(RateBucket::Payment),
         ViewerRequest::LslWriteAndCompile { .. } => Some(RateBucket::ScriptCompile),
         ViewerRequest::ObjectTouch { .. } => Some(RateBucket::Touch),
         _ => None,

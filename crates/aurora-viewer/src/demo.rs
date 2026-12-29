@@ -8864,7 +8864,7 @@ pub fn ui_sound(id: Uuid) -> aurora_audio::SoundClip {
     if source::reads_cache_files()
         && let Some(real) = demo_cache.parent()
         && let Ok(data) = crate::cache::read(
-            real.join(crate::settings::ASSET_STORE)
+            crate::cache::sound_store(&real.join(crate::settings::ASSET_STORE))
                 .join("sound")
                 .join(format!("{}.ogg", crate::cache::keyed_name(&id))),
         )
@@ -11894,6 +11894,7 @@ pub fn pbr_materials() -> Vec<(Uuid, aurora_assets::PbrMaterial)> {
     }
     list.extend(neon_room::materials());
     list.extend(neon_room::glitter_materials());
+    list.push(neon_room::mirror_material());
     list.extend(deck::materials());
     list.extend(dome::materials());
     list.extend(contact_shadows::materials());

@@ -195,6 +195,7 @@ impl Voice {
         self.connected = false;
         self.own_level = 0.0;
         self.status.clear();
+        self.mcp_muted.clear();
     }
     /// Leaves the current session, if any: its thread logs out in the
     /// background (the drop detaches the microphone at once), and is kept
@@ -710,6 +711,29 @@ impl Voice {
         }
         for link in self.neighbours.values_mut() {
             apply(link);
+        }
+    }
+
+    /// Clears all MCP-initiated local mutes, restoring each resident's
+    /// mute state to their block-list voice-mute state.
+    pub fn clear_mcp_mutes(&mut self, is_blocked: impl Fn(&Uuid) -> bool) {
+        let ids: Vec<Uuid> = self.mcp_muted.drain().collect();
+        for id in ids {
+            let effective = is_blocked(&id);
+            let apply = |link: &mut Link| {
+                link.session.set_user_mute(id, effective);
+                if effective {
+                    link.muted.insert(id);
+                } else {
+                    link.muted.remove(&id);
+                }
+            };
+            if let Some((_, link)) = &mut self.session {
+                apply(link);
+            }
+            for link in self.neighbours.values_mut() {
+                apply(link);
+            }
         }
     }
 

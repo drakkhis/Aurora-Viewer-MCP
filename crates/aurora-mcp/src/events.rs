@@ -32,6 +32,7 @@ pub const KNOWN_EVENT_SOURCES: &[&str] = &[
     "collision",
     "lease",
     "human",
+    "audit",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +183,7 @@ impl Drop for EventSseGuard {
 /// Shared viewer event bus supporting independent per-session subscriptions/cursors,
 /// live SSE broadcast, and blocking `wait_for` queries.
 pub struct EventBus {
+    instance_id: String,
     state: Mutex<BusState>,
     tx: broadcast::Sender<Arc<McpEvent>>,
     has_subscriptions: AtomicBool,
@@ -197,6 +199,7 @@ impl EventBus {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
+            instance_id: uuid::Uuid::new_v4().to_string(),
             state: Mutex::new(BusState {
                 next_seq: 0,
                 buffer: VecDeque::with_capacity(MAX_EVENTS_BUFFER),
@@ -232,6 +235,12 @@ impl EventBus {
                 .get(sid)
                 .is_some_and(|s| !s.sources.is_empty() || !s.resource_subs.is_empty())
         })
+    }
+
+    /// Unique identifier for this viewer/EventBus instance so reconnecting SSE
+    /// proxies detect restarts and reset stale `Last-Event-ID` cursors.
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 
     /// Marks `session_id` as having an active SSE stream so idle pruning will
@@ -296,6 +305,16 @@ impl EventBus {
         now: Instant,
         initial_cursor: u64,
     ) -> Result<&'a mut SessionSub, McpError> {
+        if session_id != "default"
+            && st
+                .terminated_sessions
+                .get(session_id)
+                .is_some_and(|at| now.duration_since(*at) < SESSION_IDLE_TTL)
+        {
+            return Err(McpError::PermissionDenied(format!(
+                "MCP session '{session_id}' has been terminated"
+            )));
+        }
         if !st.sessions.contains_key(session_id) {
             if st.sessions.len() >= MAX_SESSIONS {
                 let active_sse = &st.active_sse;
@@ -401,9 +420,19 @@ impl EventBus {
         let last_seq = st.next_seq;
         // Create session state before advancing the read cursor so fresh
         // sessions persist their cursor across consecutive cursor-less reads.
+        // If a cursor or explicit `after` is ahead of `last_seq` (viewer restart /
+        // sequence regression), reset to 0 so fresh events are not missed.
         let (used_after, session_sources) = {
             let sub = Self::ensure_session_mut(&mut st, session_id, now, 0)?;
-            (after.unwrap_or(sub.cursor), sub.sources.clone())
+            if sub.cursor > last_seq {
+                sub.cursor = 0;
+            }
+            let eff_after = match after {
+                Some(a) if a > last_seq => 0,
+                Some(a) => a,
+                None => sub.cursor,
+            };
+            (eff_after, sub.sources.clone())
         };
         let override_norm: Option<Vec<String>> = sources_override
             .filter(|s| !s.is_empty())
@@ -470,6 +499,14 @@ impl EventBus {
         let explicit_allowed = explicit_sources.map(|list| sources_match_list(list, source));
         let norm = explicit_allowed.is_none().then(|| normalize_source(source));
         let st = self.state.lock();
+        if session_id != "default"
+            && st
+                .terminated_sessions
+                .get(session_id)
+                .is_some_and(|at| Instant::now().duration_since(*at) < SESSION_IDLE_TTL)
+        {
+            return (false, Vec::new());
+        }
         let Some(sub) = st.sessions.get(session_id) else {
             return (explicit_allowed.unwrap_or(false), Vec::new());
         };

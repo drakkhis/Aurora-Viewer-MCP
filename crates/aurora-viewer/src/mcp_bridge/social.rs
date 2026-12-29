@@ -12,10 +12,22 @@ pub(super) struct PendingLandmark {
     last_checked_gen: Option<u64>,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 impl App {
+    fn mcp_send_direct_im(&mut self, to: Uuid, text: &str) -> Result<(), McpError> {
+        if !self.world.rlva_can_start_im(to) {
+            return Err(McpError::PermissionDenied("RLVa prevents sending IM to that resident".into()));
+        }
+        self.mcp_send(NetCommand::SendIm {
+            to,
+            message: text.to_owned(),
+        })?;
+        self.world.own_im(to, text);
+        Ok(())
+    }
+
     pub(super) fn handle_mcp_im_sessions_list(&self) -> ViewerResponse {
         let mut sessions: Vec<Value> = self
             .world
@@ -34,9 +46,16 @@ impl App {
                 let name = group_info
                     .filter(|g| !g.name.is_empty())
                     .map(|g| g.name.clone())
-                    .unwrap_or_else(|| self.world.social.name_of(&s.other));
+                    .unwrap_or_else(|| {
+                        if kind == "im" {
+                            self.world.rlva_name_unless_hidden(s.other)
+                        } else {
+                            self.world.social.name_of(&s.other)
+                        }
+                    });
+                let hidden_peer = kind == "im" && !self.world.rlva_can_name(s.other);
                 json!({
-                    "session_id": s.other.to_string(),
+                    "session_id": if hidden_peer { Uuid::nil().to_string() } else { s.other.to_string() },
                     "kind": kind,
                     "name": name,
                     "unread": s.unread,
@@ -45,7 +64,13 @@ impl App {
                     "active": group_info.map(|g| g.active),
                     "closed": group_info.map(|g| g.closed),
                     "text_muted": group_info.map(|g| g.text_muted),
-                    "participants": group_info.map(|g| g.participants.iter().map(ToString::to_string).collect::<Vec<_>>()),
+                    "participants": group_info.map(|g| {
+                        g.participants
+                            .iter()
+                            .filter(|&&id| self.world.rlva_can_name(id))
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                    }),
                 })
             })
             .collect();
@@ -87,6 +112,7 @@ impl App {
             }
             return Err(McpError::InvalidParams(format!("no open IM session '{session_id}'")));
         };
+        let is_group = self.world.groups.is_member(&session_id) || self.world.groups.sessions.contains_key(&session_id);
         let skip = sess.lines.len().saturating_sub(limit);
         let messages: Vec<Value> = sess
             .lines
@@ -94,10 +120,11 @@ impl App {
             .skip(skip)
             .map(|l| {
                 let ts_ms = l.time.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+                let hide = !is_group && l.source != self.world.agent_id && !self.world.rlva_can_name(l.source);
                 json!({
                     "timestamp_unix_ms": ts_ms,
-                    "from": l.from,
-                    "source_id": l.source.to_string(),
+                    "from": if hide { self.world.rlva_name_unless_hidden(l.source) } else { l.from.clone() },
+                    "source_id": if hide { Uuid::nil().to_string() } else { l.source.to_string() },
                     "text": l.text,
                     "kind": format!("{:?}", l.kind),
                 })
@@ -155,13 +182,7 @@ impl App {
             }
             if normalized.len() == 1 {
                 let to = normalized[0];
-                if !self.world.rlva_can_start_im(to) {
-                    return Err(McpError::PermissionDenied("RLVa prevents sending IM to that resident".into()));
-                }
-                self.mcp_send(NetCommand::SendIm {
-                    to,
-                    message: text.to_owned(),
-                })?;
+                self.mcp_send_direct_im(to, text)?;
                 return Ok(ViewerResponse::Json(json!({
                     "ok": true,
                     "kind": "im",
@@ -247,13 +268,7 @@ impl App {
         let to = target_uuid
             .or(session_id)
             .ok_or_else(|| McpError::InvalidParams("provide 'target_uuid', 'group_id', 'session_id', or 'participants'".into()))?;
-        if !self.world.rlva_can_start_im(to) {
-            return Err(McpError::PermissionDenied("RLVa prevents sending IM to that resident".into()));
-        }
-        self.mcp_send(NetCommand::SendIm {
-            to,
-            message: text.to_owned(),
-        })?;
+        self.mcp_send_direct_im(to, text)?;
         Ok(ViewerResponse::Json(json!({
             "ok": true,
             "kind": "im",
@@ -346,35 +361,44 @@ impl App {
                     from,
                     invite,
                     change_rating,
-                } => Some(json!({
-                    "notification_id": n.id,
-                    "kind": "teleport_lure",
-                    "from_id": from.to_string(),
-                    "from_name": self.world.social.name_of(from),
-                    "invite_id": invite,
-                    "change_rating": change_rating,
-                    "title": n.title,
-                    "message": n.body,
-                })),
-                Data::TeleportRequest { from, invite } => Some(json!({
-                    "notification_id": n.id,
-                    "kind": "teleport_request",
-                    "from_id": from.to_string(),
-                    "from_name": self.world.social.name_of(from),
-                    "invite_id": invite,
-                    "title": n.title,
-                    "message": n.body,
-                })),
-                Data::Friend { from, tx, offline } => Some(json!({
-                    "notification_id": n.id,
-                    "kind": "friendship_offer",
-                    "from_id": from.to_string(),
-                    "from_name": self.world.social.name_of(from),
-                    "transaction_id": tx.to_string(),
-                    "offline": offline,
-                    "title": n.title,
-                    "message": n.body,
-                })),
+                } => {
+                    let can_name = self.world.rlva_can_name(*from);
+                    Some(json!({
+                        "notification_id": n.id,
+                        "kind": "teleport_lure",
+                        "from_id": if can_name { from.to_string() } else { Uuid::nil().to_string() },
+                        "from_name": self.world.rlva_name_unless_hidden(*from),
+                        "invite_id": invite,
+                        "change_rating": change_rating,
+                        "title": n.title,
+                        "message": n.body,
+                    }))
+                }
+                Data::TeleportRequest { from, invite } => {
+                    let can_name = self.world.rlva_can_name(*from);
+                    Some(json!({
+                        "notification_id": n.id,
+                        "kind": "teleport_request",
+                        "from_id": if can_name { from.to_string() } else { Uuid::nil().to_string() },
+                        "from_name": self.world.rlva_name_unless_hidden(*from),
+                        "invite_id": invite,
+                        "title": n.title,
+                        "message": n.body,
+                    }))
+                }
+                Data::Friend { from, tx, offline } => {
+                    let can_name = self.world.rlva_can_name(*from);
+                    Some(json!({
+                        "notification_id": n.id,
+                        "kind": "friendship_offer",
+                        "from_id": if can_name { from.to_string() } else { Uuid::nil().to_string() },
+                        "from_name": self.world.rlva_name_unless_hidden(*from),
+                        "transaction_id": tx.to_string(),
+                        "offline": offline,
+                        "title": n.title,
+                        "message": n.body,
+                    }))
+                }
                 Data::Group {
                     group, tx, offline, fee, ..
                 } => Some(json!({
@@ -399,19 +423,24 @@ impl App {
     }
 
     pub(super) fn handle_mcp_social_offer_respond(&mut self, notification_id: u64, accept: bool) -> Result<ViewerResponse, McpError> {
-        let (kind_name, subject_id, group_fee_pending) = self
+        let (kind_name, subject_id, group_fee_pending, group_fee_confirming) = self
             .world
             .notifications
             .list
             .iter()
             .find(|n| n.id == notification_id)
             .and_then(|n| match &n.data {
-                Data::Lure { from, .. } => Some(("teleport_lure", *from, None)),
-                Data::TeleportRequest { from, .. } => Some(("teleport_request", *from, None)),
-                Data::Friend { from, .. } => Some(("friendship_offer", *from, None)),
+                Data::Lure { from, .. } => Some(("teleport_lure", *from, None, None)),
+                Data::TeleportRequest { from, .. } => Some(("teleport_request", *from, None, None)),
+                Data::Friend { from, .. } => Some(("friendship_offer", *from, None, None)),
                 Data::Group {
                     group, fee, confirming, ..
-                } => Some(("group_invitation", *group, (*fee > 0 && !*confirming).then_some(*fee))),
+                } => Some((
+                    "group_invitation",
+                    *group,
+                    (*fee > 0 && !*confirming).then_some(*fee),
+                    (*fee > 0 && *confirming).then_some(*fee),
+                )),
                 _ => None,
             })
             .ok_or_else(|| {
@@ -429,7 +458,6 @@ impl App {
 
         if accept && let Some(fee) = group_fee_pending {
             if self.world.balance.is_some_and(|balance| balance < fee) {
-                let _ = self.world.respond_notification(notification_id, Response::Accept);
                 return Err(McpError::InvalidParams(format!(
                     "insufficient L$ balance to pay group join fee of L${fee}"
                 )));
@@ -470,14 +498,29 @@ impl App {
             })));
         }
 
+        let recorded_fee = if accept && let Some(fee) = group_fee_confirming {
+            self.check_and_record_economy_spend(fee)?;
+            Some(fee)
+        } else {
+            None
+        };
+
         let (commands, error_note) = self
             .world
             .respond_notification(notification_id, if accept { Response::Accept } else { Response::Decline });
         if let Some(err) = error_note {
+            if let Some(fee) = recorded_fee {
+                self.mcp_bridge.session_lindens_spent -= fee;
+            }
             return Err(McpError::PermissionDenied(err));
         }
         for cmd in commands {
-            self.mcp_send(cmd)?;
+            if let Err(e) = self.mcp_send(cmd) {
+                if let Some(fee) = recorded_fee {
+                    self.mcp_bridge.session_lindens_spent -= fee;
+                }
+                return Err(e);
+            }
         }
         Ok(ViewerResponse::Json(json!({
             "ok": true,

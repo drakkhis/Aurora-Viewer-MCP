@@ -6,9 +6,9 @@
 use aurora_mcp::{DEFAULT_MCP_PORT, McpProfile, list_tools_for_profile, negotiate_protocol_version};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// How long one request may take. Tool calls run up to the viewer's own
@@ -16,11 +16,190 @@ use std::time::{Duration, Instant};
 /// generous room; anything else should answer at once.
 const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(600);
 const OTHER_TIMEOUT: Duration = Duration::from_secs(30);
+const HEADER_DEADLINE: Duration = Duration::from_secs(10);
+const SHUTDOWN_JOIN_BUDGET: Duration = Duration::from_millis(2500);
+const MAX_STDIN_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
 const WORKER_THREADS: usize = 8;
 const WORK_QUEUE_CAP: usize = 256;
+const WAIT_WORKER_THREADS: usize = 8;
+const WAIT_QUEUE_CAP: usize = 64;
 /// Evict pooled keep-alive sockets comfortably below `server.rs`'s 60 s
 /// `HTTP_KEEP_ALIVE_IDLE_TIMEOUT` so idle pauses do not hit stale sockets.
 const KEEP_ALIVE_MAX_IDLE: Duration = Duration::from_secs(45);
+
+#[derive(Default)]
+struct ActiveSockets {
+    next_id: AtomicU64,
+    streams: Mutex<Vec<(u64, TcpStream)>>,
+}
+
+impl ActiveSockets {
+    fn register(&self, stream: &TcpStream) -> Option<u64> {
+        let cloned = stream.try_clone().ok()?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.streams.lock().unwrap_or_else(|e| e.into_inner()).push((id, cloned));
+        Some(id)
+    }
+
+    fn unregister(&self, id: u64) {
+        self.streams.lock().unwrap_or_else(|e| e.into_inner()).retain(|(sid, _)| *sid != id);
+    }
+
+    fn shutdown_all(&self) {
+        let list = std::mem::take(&mut *self.streams.lock().unwrap_or_else(|e| e.into_inner()));
+        for (_, stream) in list {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+struct SocketGuard<'a> {
+    registry: &'a ActiveSockets,
+    id: Option<u64>,
+}
+
+impl<'a> SocketGuard<'a> {
+    fn new(registry: &'a ActiveSockets, stream: &TcpStream) -> Self {
+        Self {
+            registry,
+            id: registry.register(stream),
+        }
+    }
+}
+
+impl Drop for SocketGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.registry.unregister(id);
+        }
+    }
+}
+
+struct JoinTracker {
+    remaining: AtomicUsize,
+    wait_lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl JoinTracker {
+    fn new() -> Self {
+        Self {
+            remaining: AtomicUsize::new(0),
+            wait_lock: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn add_thread(&self) {
+        self.remaining.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn mark_done(&self) {
+        if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _g = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.cvar.notify_all();
+        }
+    }
+
+    fn wait_bounded(&self, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        let mut guard = self.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.remaining.load(Ordering::SeqCst) > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (g, _) = self.cvar.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+        true
+    }
+}
+
+enum StdinLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+fn read_stdin_line_limited<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<StdinLine> {
+    let mut buf = Vec::new();
+    let mut overflowed = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if overflowed {
+                return Ok(StdinLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(StdinLine::Eof);
+            }
+            return Ok(StdinLine::Line(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if !overflowed {
+                if buf.len().saturating_add(take) > max_bytes {
+                    overflowed = true;
+                } else {
+                    buf.extend_from_slice(&available[..take]);
+                }
+            }
+            reader.consume(take);
+            return Ok(if overflowed {
+                StdinLine::TooLong
+            } else {
+                StdinLine::Line(String::from_utf8_lossy(&buf).into_owned())
+            });
+        }
+        let len = available.len();
+        if !overflowed {
+            if buf.len().saturating_add(len) > max_bytes {
+                overflowed = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+fn build_correlated_error_reply(parsed: &Value, make_reply: impl Fn(&Value, Value) -> Value) -> Option<String> {
+    match parsed {
+        Value::Array(items) => {
+            let mut replies = Vec::new();
+            for item in items {
+                let method = item.get("method").and_then(Value::as_str).unwrap_or("");
+                if method.starts_with("notifications/") {
+                    continue;
+                }
+                if let Some(id) = item.get("id").cloned() {
+                    replies.push(make_reply(item, id));
+                }
+            }
+            if replies.is_empty() {
+                None
+            } else {
+                Some(Value::Array(replies).to_string())
+            }
+        }
+        _ => {
+            let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+            if method.starts_with("notifications/") {
+                return None;
+            }
+            let id = parsed.get("id").cloned()?;
+            Some(make_reply(parsed, id).to_string())
+        }
+    }
+}
 
 struct PooledConn {
     reader: BufReader<TcpStream>,
@@ -71,6 +250,140 @@ fn write_line(stdout: &Mutex<std::io::Stdout>, line: &str) {
     let _ = out.flush();
 }
 
+/// Long-blocking wait/capture/copy calls (and batches containing them) run on
+/// a dedicated pool so concurrent slow calls cannot starve fast control calls
+/// such as `avatar_stop` or `control_release`.
+fn is_blocking_wait_request(parsed: &Value) -> bool {
+    if let Value::Array(items) = parsed {
+        return items.iter().any(is_blocking_wait_request);
+    }
+    if parsed.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return false;
+    }
+    let Some(params) = parsed.get("params") else {
+        return false;
+    };
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return false;
+    };
+    match name {
+        "wait_for_event" | "human_ask" | "lsl_listen_script_output" | "capture_orbit" | "object_copy_contents_to_inventory" => true,
+        "avatar_walk_to" | "nav_move_and_teleport" | "teleport_home" | "teleport_landmark" => params
+            .get("arguments")
+            .and_then(|a| a.get("wait"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Resets the SSE replay cursor to `Some(0)` whenever the viewer reports a new
+/// runtime `X-Aurora-Instance-Id` (viewer restart) so subsequent reconnects
+/// explicitly replay from 0 instead of skipping post-restart events.
+fn reconcile_sse_instance_cursor(
+    last_instance_id: &mut Option<String>,
+    last_event_id: &mut Option<u64>,
+    response_instance_id: Option<String>,
+) {
+    if let Some(id) = response_instance_id
+        && last_instance_id.as_deref() != Some(id.as_str())
+    {
+        if last_instance_id.is_some() {
+            *last_event_id = Some(0);
+        }
+        *last_instance_id = Some(id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_worker_pool(
+    prefix: &'static str,
+    threads: usize,
+    queue_cap: usize,
+    addr: SocketAddr,
+    port: u16,
+    stdout: Arc<Mutex<std::io::Stdout>>,
+    session_id: Arc<String>,
+    tokens: Arc<TokenCache>,
+    sockets: Arc<ActiveSockets>,
+    tracker: Arc<JoinTracker>,
+    ever_connected: Arc<AtomicBool>,
+) -> (mpsc::SyncSender<WorkItem>, Vec<std::thread::JoinHandle<()>>) {
+    let (tx, rx) = mpsc::sync_channel::<WorkItem>(queue_cap);
+    let shared_rx = Arc::new(Mutex::new(rx));
+    let mut workers = Vec::with_capacity(threads);
+    for idx in 0..threads {
+        let rx = Arc::clone(&shared_rx);
+        let stdout = Arc::clone(&stdout);
+        let session_id = Arc::clone(&session_id);
+        let tokens = Arc::clone(&tokens);
+        let sockets = Arc::clone(&sockets);
+        let worker_tracker = Arc::clone(&tracker);
+        let worker_connected = Arc::clone(&ever_connected);
+        tracker.add_thread();
+        let handle = std::thread::Builder::new().name(format!("{prefix}-{idx}")).spawn(move || {
+            let mut conn: Option<PooledConn> = None;
+            loop {
+                let item = {
+                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recv()
+                };
+                let Ok(item) = item else {
+                    break;
+                };
+                let has_tool_call = match &item.parsed {
+                    Value::Array(items) => items.iter().any(|v| v.get("method").and_then(Value::as_str) == Some("tools/call")),
+                    _ => item.parsed.get("method").and_then(Value::as_str) == Some("tools/call"),
+                };
+                let timeout = if has_tool_call { TOOL_CALL_TIMEOUT } else { OTHER_TIMEOUT };
+                let idempotent = is_idempotent_request(&item.parsed);
+                match forward_http_tracked(
+                    addr,
+                    item.body.as_bytes(),
+                    &session_id,
+                    timeout,
+                    idempotent,
+                    &tokens,
+                    &mut conn,
+                    Some(&sockets),
+                ) {
+                    Ok(Some(reply_body)) if !reply_body.trim().is_empty() => {
+                        worker_connected.store(true, Ordering::Relaxed);
+                        write_line(&stdout, reply_body.trim());
+                    }
+                    Ok(_) => {
+                        worker_connected.store(true, Ordering::Relaxed);
+                    }
+                    Err(ForwardError::HttpStatus { status, body }) => {
+                        worker_connected.store(true, Ordering::Relaxed);
+                        if let Some(out) =
+                            build_correlated_error_reply(&item.parsed, |_, req_id| map_non_2xx_to_jsonrpc(req_id, status, &body))
+                        {
+                            write_line(&stdout, &out);
+                        }
+                    }
+                    Err(ForwardError::Transport(e)) => {
+                        if let Some(out) = build_correlated_error_reply(&item.parsed, |req, req_id| {
+                            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                            handle_offline_request(req_id, method, &params, port, &e)
+                        }) {
+                            write_line(&stdout, &out);
+                        }
+                    }
+                }
+            }
+            worker_tracker.mark_done();
+        });
+        if let Ok(h) = handle {
+            workers.push(h);
+        } else {
+            tracker.mark_done();
+        }
+    }
+    (tx, workers)
+}
+
 fn main() {
     let port = std::env::var("AURORA_MCP_PORT")
         .ok()
@@ -84,6 +397,8 @@ fn main() {
     let tokens = Arc::new(TokenCache::new(port));
     let stop_push = Arc::new(AtomicBool::new(false));
     let ever_connected = Arc::new(AtomicBool::new(false));
+    let sockets = Arc::new(ActiveSockets::default());
+    let tracker = Arc::new(JoinTracker::new());
     let push_enabled = std::env::var("AURORA_MCP_STDIO_PUSH")
         .ok()
         .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"));
@@ -93,74 +408,72 @@ fn main() {
         let push_tokens = Arc::clone(&tokens);
         let push_stop = Arc::clone(&stop_push);
         let push_connected = Arc::clone(&ever_connected);
-        std::thread::Builder::new()
-            .name("aurora-stdio-sse".into())
-            .spawn(move || run_sse_listener(addr, push_stdout, push_session, push_tokens, push_stop, push_connected))
-            .ok()
+        let push_sockets = Arc::clone(&sockets);
+        let push_tracker = Arc::clone(&tracker);
+        push_tracker.add_thread();
+        match std::thread::Builder::new().name("aurora-stdio-sse".into()).spawn(move || {
+            run_sse_listener(
+                addr,
+                push_stdout,
+                push_session,
+                push_tokens,
+                push_stop,
+                push_sockets,
+                push_connected,
+            );
+            push_tracker.mark_done();
+        }) {
+            Ok(h) => Some(h),
+            Err(_) => {
+                tracker.mark_done();
+                None
+            }
+        }
     } else {
         None
     };
 
-    let (work_tx, work_rx) = mpsc::sync_channel::<WorkItem>(WORK_QUEUE_CAP);
-    let shared_rx = Arc::new(Mutex::new(work_rx));
-    let mut workers = Vec::with_capacity(WORKER_THREADS);
-    for idx in 0..WORKER_THREADS {
-        let rx = Arc::clone(&shared_rx);
-        let stdout = Arc::clone(&stdout);
-        let session_id = Arc::clone(&session_id);
-        let tokens = Arc::clone(&tokens);
-        let worker_connected = Arc::clone(&ever_connected);
-        let handle = std::thread::Builder::new().name(format!("aurora-stdio-{idx}")).spawn(move || {
-            let mut conn: Option<PooledConn> = None;
-            loop {
-                let item = {
-                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.recv()
-                };
-                let Ok(item) = item else {
-                    break;
-                };
-                let id = item.parsed.get("id").cloned();
-                let method = item.parsed.get("method").and_then(Value::as_str).unwrap_or("");
-                let params = item.parsed.get("params").cloned().unwrap_or_else(|| json!({}));
-                let timeout = if method == "tools/call" { TOOL_CALL_TIMEOUT } else { OTHER_TIMEOUT };
-                let idempotent = is_idempotent_request(&item.parsed);
-                match forward_http(addr, item.body.as_bytes(), &session_id, timeout, idempotent, &tokens, &mut conn) {
-                    Ok(Some(reply_body)) if !reply_body.trim().is_empty() => {
-                        worker_connected.store(true, Ordering::Relaxed);
-                        write_line(&stdout, reply_body.trim());
-                    }
-                    Ok(_) => {
-                        worker_connected.store(true, Ordering::Relaxed);
-                    }
-                    Err(ForwardError::HttpStatus { status, body }) => {
-                        worker_connected.store(true, Ordering::Relaxed);
-                        if id.is_none() || method.starts_with("notifications/") {
-                            continue;
-                        }
-                        let req_id = id.unwrap_or(Value::Null);
-                        let reply = map_non_2xx_to_jsonrpc(req_id, status, &body);
-                        write_line(&stdout, &reply.to_string());
-                    }
-                    Err(ForwardError::Transport(e)) => {
-                        if id.is_none() || method.starts_with("notifications/") {
-                            continue;
-                        }
-                        let req_id = id.unwrap_or(Value::Null);
-                        let reply = handle_offline_request(req_id, method, &params, port, &e);
-                        write_line(&stdout, &reply.to_string());
-                    }
-                }
-            }
-        });
-        if let Ok(h) = handle {
-            workers.push(h);
-        }
-    }
+    let (work_tx, workers) = spawn_worker_pool(
+        "aurora-stdio",
+        WORKER_THREADS,
+        WORK_QUEUE_CAP,
+        addr,
+        port,
+        Arc::clone(&stdout),
+        Arc::clone(&session_id),
+        Arc::clone(&tokens),
+        Arc::clone(&sockets),
+        Arc::clone(&tracker),
+        Arc::clone(&ever_connected),
+    );
+    let (wait_tx, wait_workers) = spawn_worker_pool(
+        "aurora-stdio-wait",
+        WAIT_WORKER_THREADS,
+        WAIT_QUEUE_CAP,
+        addr,
+        port,
+        Arc::clone(&stdout),
+        Arc::clone(&session_id),
+        Arc::clone(&tokens),
+        Arc::clone(&sockets),
+        Arc::clone(&tracker),
+        Arc::clone(&ever_connected),
+    );
 
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else {
-            break;
+    let mut stdin_lock = stdin.lock();
+    loop {
+        let line = match read_stdin_line_limited(&mut stdin_lock, MAX_STDIN_LINE_BYTES) {
+            Ok(StdinLine::Eof) | Err(_) => break,
+            Ok(StdinLine::TooLong) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32600, "message": "stdin JSON-RPC line exceeds 2 MiB limit" }
+                });
+                write_line(&stdout, &err.to_string());
+                continue;
+            }
+            Ok(StdinLine::Line(l)) => l,
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -179,26 +492,52 @@ fn main() {
             }
         };
 
-        if work_tx
-            .send(WorkItem {
-                body: trimmed.to_owned(),
-                parsed,
-            })
-            .is_err()
-        {
-            break;
+        let is_wait = is_blocking_wait_request(&parsed);
+        let item = WorkItem {
+            body: trimmed.to_owned(),
+            parsed,
+        };
+        let target_tx = if is_wait { &wait_tx } else { &work_tx };
+        match target_tx.try_send(item) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(item)) => {
+                let msg = if is_wait {
+                    "too many concurrent blocking wait calls in flight"
+                } else {
+                    "stdio proxy request queue is full"
+                };
+                if let Some(out) = build_correlated_error_reply(&item.parsed, |_, req_id| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32029, "message": msg }
+                    })
+                }) {
+                    write_line(&stdout, &out);
+                }
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => break,
         }
     }
-    drop(work_tx);
-    for h in workers {
-        let _ = h.join();
-    }
     stop_push.store(true, Ordering::Relaxed);
-    if let Some(h) = push_handle {
-        let _ = h.join();
-    }
     if ever_connected.load(Ordering::Relaxed) {
         terminate_http_session(addr, &session_id, &tokens);
+    }
+    sockets.shutdown_all();
+    drop(work_tx);
+    drop(wait_tx);
+    if tracker.wait_bounded(SHUTDOWN_JOIN_BUDGET) {
+        for h in workers {
+            let _ = h.join();
+        }
+        for h in wait_workers {
+            let _ = h.join();
+        }
+        if let Some(h) = push_handle {
+            let _ = h.join();
+        }
+    } else {
+        std::process::exit(0);
     }
 }
 
@@ -230,28 +569,82 @@ fn sleep_interruptible(stop_push: &AtomicBool, total: Duration) {
     }
 }
 
+fn read_line_bounded_interruptible(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+    stop: &AtomicBool,
+    deadline: Option<Instant>,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Err(std::io::Error::new(ErrorKind::TimedOut, "SSE header deadline exceeded"));
+        }
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(std::io::Error::new(ErrorKind::InvalidData, "SSE line exceeds limit"));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            reader.consume(len);
+            return Err(std::io::Error::new(ErrorKind::InvalidData, "SSE line exceeds limit"));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
 fn run_sse_listener(
     addr: SocketAddr,
     stdout: Arc<Mutex<std::io::Stdout>>,
     session_id: Arc<String>,
     tokens: Arc<TokenCache>,
     stop_push: Arc<AtomicBool>,
+    sockets: Arc<ActiveSockets>,
     ever_connected: Arc<AtomicBool>,
 ) {
     let mut last_event_id: Option<u64> = None;
+    let mut last_instance_id: Option<String> = None;
     while !stop_push.load(Ordering::Relaxed) {
         // proxy-guard: loopback-only MCP stdio proxy connecting to 127.0.0.1
         let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
             sleep_interruptible(&stop_push, Duration::from_secs(2));
             continue;
         };
+        let _sock_guard = SocketGuard::new(&sockets, &stream);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
         let auth_line = tokens.get().map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
         let last_id_line = last_event_id.map(|id| format!("Last-Event-ID: {id}\r\n")).unwrap_or_default();
+        let instance_line = last_instance_id
+            .as_deref()
+            .map(|id| format!("X-Aurora-Instance-Id: {id}\r\n"))
+            .unwrap_or_default();
         let req = format!(
-            "GET /mcp HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n{auth_line}Mcp-Session-Id: {session_id}\r\n{last_id_line}\r\n"
+            "GET /mcp HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n{auth_line}Mcp-Session-Id: {session_id}\r\n{last_id_line}{instance_line}\r\n"
         );
 
         let mut reader = BufReader::new(stream);
@@ -260,36 +653,46 @@ fn run_sse_listener(
             continue;
         }
 
-        // Read HTTP status + headers.
+        // Read HTTP status + headers with bounded line size, header count, and total deadline.
         let mut status_ok = false;
-        let mut line = String::new();
+        let mut response_instance_id: Option<String> = None;
         let mut first_line = true;
         let mut header_failed = false;
+        let mut header_count = 0usize;
+        let header_deadline = Instant::now() + HEADER_DEADLINE;
         loop {
             if stop_push.load(Ordering::Relaxed) {
                 return;
             }
-            match reader.read_line(&mut line) {
-                Ok(0) => {
+            match read_line_bounded_interruptible(&mut reader, MAX_PROXY_LINE_BYTES, &stop_push, Some(header_deadline)) {
+                Ok(None) => {
                     header_failed = true;
                     break;
                 }
-                Ok(_) => {
-                    if !line.ends_with('\n') {
-                        continue;
-                    }
+                Ok(Some(line)) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     if first_line {
                         status_ok = trimmed.starts_with("HTTP/") && trimmed.contains(" 200 ");
                         first_line = false;
-                    }
-                    let done = trimmed.is_empty();
-                    line.clear();
-                    if done {
-                        break;
+                    } else {
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        header_count += 1;
+                        if header_count > MAX_PROXY_HEADERS {
+                            header_failed = true;
+                            break;
+                        }
+                        if let Some((name, value)) = trimmed.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("x-aurora-instance-id")
+                        {
+                            let v = value.trim();
+                            if !v.is_empty() {
+                                response_instance_id = Some(v.to_owned());
+                            }
+                        }
                     }
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => continue,
                 Err(_) => {
                     header_failed = true;
                     break;
@@ -304,23 +707,21 @@ fn run_sse_listener(
             continue;
         }
         ever_connected.store(true, Ordering::Relaxed);
+        reconcile_sse_instance_cursor(&mut last_instance_id, &mut last_event_id, response_instance_id);
 
         // Stream SSE events and forward JSON-RPC notifications/* to stdio.
         let mut event_id: Option<u64> = None;
         let mut data_lines: Vec<String> = Vec::new();
-        line.clear();
+        let mut data_bytes: usize = 0;
+        let mut event_overflowed = false;
         while !stop_push.load(Ordering::Relaxed) {
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if !line.ends_with('\n') {
-                        continue;
-                    }
+            match read_line_bounded_interruptible(&mut reader, MAX_SSE_LINE_BYTES, &stop_push, None) {
+                Ok(None) | Err(_) => break,
+                Ok(Some(line)) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     if trimmed.is_empty() {
-                        if !data_lines.is_empty() {
+                        if !event_overflowed && !data_lines.is_empty() {
                             let payload = data_lines.join("\n");
-                            data_lines.clear();
                             if let Some(id) = event_id.take() {
                                 last_event_id = Some(id);
                             }
@@ -334,15 +735,22 @@ fn run_sse_listener(
                         } else {
                             event_id = None;
                         }
+                        data_lines.clear();
+                        data_bytes = 0;
+                        event_overflowed = false;
                     } else if let Some(rest) = trimmed.strip_prefix("id:") {
                         event_id = rest.trim().parse::<u64>().ok();
                     } else if let Some(rest) = trimmed.strip_prefix("data:") {
-                        data_lines.push(rest.trim_start_matches(' ').to_owned());
+                        let chunk = rest.trim_start_matches(' ');
+                        data_bytes = data_bytes.saturating_add(chunk.len());
+                        if data_bytes > MAX_SSE_EVENT_BYTES {
+                            event_overflowed = true;
+                            data_lines.clear();
+                        } else if !event_overflowed {
+                            data_lines.push(chunk.to_owned());
+                        }
                     }
-                    line.clear();
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => continue,
-                Err(_) => break,
             }
         }
         sleep_interruptible(&stop_push, Duration::from_secs(2));
@@ -438,6 +846,9 @@ fn handle_offline_request(req_id: Value, method: &str, params: &Value, port: u16
 }
 
 fn is_idempotent_request(parsed: &Value) -> bool {
+    if let Value::Array(items) = parsed {
+        return !items.is_empty() && items.iter().all(is_idempotent_request);
+    }
     let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
     match method {
         "initialize"
@@ -558,6 +969,18 @@ fn forward_http_once(
     token: Option<&str>,
     conn: &mut Option<PooledConn>,
 ) -> HttpAttempt {
+    forward_http_once_tracked(addr, body, session_id, read_timeout, token, conn, None)
+}
+
+fn forward_http_once_tracked(
+    addr: SocketAddr,
+    body: &[u8],
+    session_id: &str,
+    read_timeout: Duration,
+    token: Option<&str>,
+    conn: &mut Option<PooledConn>,
+    sockets: Option<&ActiveSockets>,
+) -> HttpAttempt {
     let was_reused = conn.is_some();
     let pooled = match conn.as_mut() {
         Some(p) => p,
@@ -574,6 +997,7 @@ fn forward_http_once(
         }
     };
     let reader = &mut pooled.reader;
+    let _sock_guard = sockets.map(|reg| SocketGuard::new(reg, reader.get_ref()));
     let _ = reader.get_ref().set_read_timeout(Some(read_timeout));
     let _ = reader.get_ref().set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -613,7 +1037,14 @@ fn forward_http_once(
     let mut content_length: Option<usize> = None;
     let mut server_close = false;
     let mut header_count = 0usize;
+    let header_deadline = Instant::now() + HEADER_DEADLINE;
     loop {
+        let rem = header_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            *conn = None;
+            return HttpAttempt::FailedAfterWrite(std::io::Error::new(ErrorKind::TimedOut, "HTTP response header timeout"));
+        }
+        let _ = reader.get_ref().set_read_timeout(Some(rem.min(read_timeout)));
         match read_line_limited_retry(reader, MAX_PROXY_LINE_BYTES) {
             Ok(None) => {
                 *conn = None;
@@ -643,6 +1074,7 @@ fn forward_http_once(
             }
         }
     }
+    let _ = reader.get_ref().set_read_timeout(Some(read_timeout));
 
     let payload_res = if let Some(len) = content_length {
         if len > MAX_PROXY_RESPONSE_BYTES {
@@ -709,7 +1141,8 @@ fn forward_http_once(
     }
 }
 
-fn forward_http(
+#[allow(clippy::too_many_arguments)]
+fn forward_http_tracked(
     addr: SocketAddr,
     body: &[u8],
     session_id: &str,
@@ -717,8 +1150,34 @@ fn forward_http(
     idempotent: bool,
     tokens: &TokenCache,
     conn: &mut Option<PooledConn>,
+    sockets: Option<&ActiveSockets>,
 ) -> Result<Option<String>, ForwardError> {
-    forward_http_with_idle_limit(addr, body, session_id, read_timeout, idempotent, tokens, conn, KEEP_ALIVE_MAX_IDLE)
+    forward_http_with_idle_limit_tracked(
+        addr,
+        body,
+        session_id,
+        read_timeout,
+        idempotent,
+        tokens,
+        conn,
+        KEEP_ALIVE_MAX_IDLE,
+        sockets,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn forward_http_with_idle_limit(
+    addr: SocketAddr,
+    body: &[u8],
+    session_id: &str,
+    read_timeout: Duration,
+    idempotent: bool,
+    tokens: &TokenCache,
+    conn: &mut Option<PooledConn>,
+    max_idle: Duration,
+) -> Result<Option<String>, ForwardError> {
+    forward_http_with_idle_limit_tracked(addr, body, session_id, read_timeout, idempotent, tokens, conn, max_idle, None)
 }
 
 /// Non-blocking pre-flight probe for an idle HTTP/1.1 keep-alive socket before
@@ -744,7 +1203,7 @@ fn is_reused_conn_closed(reader: &mut BufReader<TcpStream>) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn forward_http_with_idle_limit(
+fn forward_http_with_idle_limit_tracked(
     addr: SocketAddr,
     body: &[u8],
     session_id: &str,
@@ -753,6 +1212,7 @@ fn forward_http_with_idle_limit(
     tokens: &TokenCache,
     conn: &mut Option<PooledConn>,
     max_idle: Duration,
+    sockets: Option<&ActiveSockets>,
 ) -> Result<Option<String>, ForwardError> {
     for attempt in 0..3 {
         if conn
@@ -763,7 +1223,7 @@ fn forward_http_with_idle_limit(
         }
         let was_reused = conn.is_some();
         let token = tokens.get();
-        match forward_http_once(addr, body, session_id, read_timeout, token.as_deref(), conn) {
+        match forward_http_once_tracked(addr, body, session_id, read_timeout, token.as_deref(), conn, sockets) {
             HttpAttempt::Reply(r) => return Ok(r),
             HttpAttempt::HttpError { status, body } => return Err(ForwardError::HttpStatus { status, body }),
             HttpAttempt::Unauthorized if attempt < 2 => {
@@ -1227,5 +1687,64 @@ mod tests {
         );
         assert!(conn.is_none());
         let _ = srv.join();
+    }
+
+    #[test]
+    fn blocking_wait_classification_isolates_long_waits_from_control_calls() {
+        assert!(is_blocking_wait_request(
+            &json!({ "method": "tools/call", "params": { "name": "wait_for_event", "arguments": {} } })
+        ));
+        assert!(is_blocking_wait_request(
+            &json!({ "method": "tools/call", "params": { "name": "human_ask", "arguments": {} } })
+        ));
+        assert!(is_blocking_wait_request(
+            &json!({ "method": "tools/call", "params": { "name": "avatar_walk_to", "arguments": { "wait": true } } })
+        ));
+        assert!(!is_blocking_wait_request(
+            &json!({ "method": "tools/call", "params": { "name": "avatar_walk_to", "arguments": { "wait": false } } })
+        ));
+        assert!(!is_blocking_wait_request(
+            &json!({ "method": "tools/call", "params": { "name": "avatar_stop", "arguments": {} } })
+        ));
+        assert!(!is_blocking_wait_request(
+            &json!({ "method": "tools/call", "params": { "name": "control_release", "arguments": {} } })
+        ));
+    }
+
+    #[test]
+    fn reconcile_sse_instance_cursor_resets_cursor_on_viewer_restart() {
+        let mut instance_id = None;
+        let mut last_event_id = Some(42);
+        reconcile_sse_instance_cursor(&mut instance_id, &mut last_event_id, Some("inst-a".into()));
+        assert_eq!(instance_id.as_deref(), Some("inst-a"));
+        assert_eq!(last_event_id, Some(42));
+
+        // Same instance keeps cursor.
+        reconcile_sse_instance_cursor(&mut instance_id, &mut last_event_id, Some("inst-a".into()));
+        assert_eq!(last_event_id, Some(42));
+
+        // New instance (viewer restarted) resets cursor to Some(0).
+        reconcile_sse_instance_cursor(&mut instance_id, &mut last_event_id, Some("inst-b".into()));
+        assert_eq!(instance_id.as_deref(), Some("inst-b"));
+        assert_eq!(last_event_id, Some(0));
+    }
+
+    #[test]
+    fn batch_blocking_classification_and_correlated_errors_work() {
+        let batch = json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "capture_orbit", "arguments": {} } },
+            { "jsonrpc": "2.0", "method": "notifications/initialized" },
+            { "jsonrpc": "2.0", "id": 2, "method": "ping" }
+        ]);
+        assert!(is_blocking_wait_request(&batch));
+        assert!(is_blocking_wait_request(&json!({
+            "method": "tools/call",
+            "params": { "name": "teleport_home", "arguments": { "wait": true } }
+        })));
+        let err_str = build_correlated_error_reply(&batch, |_, id| map_non_2xx_to_jsonrpc(id, 503, "busy")).unwrap();
+        let arr: Vec<Value> = serde_json::from_str(&err_str).unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], json!(1));
+        assert_eq!(arr[1]["id"], json!(2));
     }
 }

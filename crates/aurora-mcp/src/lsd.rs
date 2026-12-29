@@ -319,6 +319,7 @@ pub fn stress_test_payload(payload: &Value, protected_keys: bool, filter_regex: 
     let mut store = LinksetDataStore::new();
     let mut oversized_values = Vec::new();
     let mut rejected_keys = Vec::new();
+    let mut hit_memory_limit = false;
     let pass_hash = protected_keys.then(|| hash_passphrase("stress-test-passphrase"));
 
     match payload {
@@ -346,6 +347,9 @@ pub fn stress_test_payload(payload: &Value, protected_keys: bool, filter_regex: 
                 }
                 let rc = store.write_with_hash(k, &val_str, pass_hash.as_deref());
                 if rc != LINKSETDATA_OK && rc != LINKSETDATA_NOUPDATE {
+                    if rc == LINKSETDATA_EMEMORY {
+                        hit_memory_limit = true;
+                    }
                     rejected_keys.push(json!({
                         "key": k,
                         "bytes": k.len() + val_str.len(),
@@ -369,6 +373,9 @@ pub fn stress_test_payload(payload: &Value, protected_keys: bool, filter_regex: 
             }
             let rc = store.write_with_hash("root", &serialized, pass_hash.as_deref());
             if rc != LINKSETDATA_OK {
+                if rc == LINKSETDATA_EMEMORY {
+                    hit_memory_limit = true;
+                }
                 rejected_keys.push(json!({
                     "key": "root",
                     "bytes": serialized.len(),
@@ -387,7 +394,7 @@ pub fn stress_test_payload(payload: &Value, protected_keys: bool, filter_regex: 
 
     let used = store.used_bytes();
     Ok(json!({
-        "fits_in_128kib": rejected_keys.is_empty() && used <= LSD_MAX_BYTES,
+        "fits_in_128kib": !hit_memory_limit && used <= LSD_MAX_BYTES,
         "capacity_bytes": LSD_MAX_BYTES,
         "used_bytes": used,
         "available_bytes": LSD_MAX_BYTES.saturating_sub(used),

@@ -43,6 +43,67 @@ thread_local! {
     /// The files read on this thread while `recording` runs, each stamped
     /// just before its read.
     static READS: std::cell::RefCell<Option<local::Stamp>> = const { std::cell::RefCell::new(None) };
+    /// Active confinement roots for MCP-initiated asset imports on this thread.
+    static CONFINED_ROOTS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_confined_roots<T>(roots: Option<Vec<PathBuf>>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Option<Vec<PathBuf>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                CONFINED_ROOTS.with(|slot| slot.replace(prev));
+            }
+        }
+    }
+    let prev = CONFINED_ROOTS.with(|slot| slot.replace(roots));
+    let _restore = Restore(Some(prev));
+    f()
+}
+
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn check_confined_path(raw: &Path) -> Result<PathBuf, AssetError> {
+    let roots_opt = CONFINED_ROOTS.with(|slot| slot.borrow().clone());
+    let Some(roots) = roots_opt else {
+        return raw.canonicalize().map_err(|_| AssetError::invalid("file not found"));
+    };
+    if is_symlink_or_reparse(raw) {
+        return Err(AssetError::invalid("refusing symlink/reparse file during confined import"));
+    }
+    let canon = raw.canonicalize().map_err(|_| AssetError::invalid("file not found"))?;
+    if !roots.iter().any(|r| canon.starts_with(r)) {
+        return Err(AssetError::invalid("referenced file is outside allowed import directories"));
+    }
+    Ok(canon)
+}
+
+fn open_file_checked(path: &Path, max_bytes: Option<u64>) -> Result<File, AssetError> {
+    let roots_opt = CONFINED_ROOTS.with(|slot| slot.borrow().clone());
+    if let Some(roots) = roots_opt {
+        if is_symlink_or_reparse(path) {
+            return Err(AssetError::invalid("refusing symlink/reparse file during confined import"));
+        }
+        let canon = path.canonicalize().map_err(|_| AssetError::invalid("file cannot be opened"))?;
+        aurora_mcp::asset_inspect::open_confined_regular_file(&canon, &roots, max_bytes, &path.display().to_string())
+            .map_err(|e| AssetError::invalid(e.to_string()))
+    } else {
+        File::open(path).map_err(|_| AssetError::invalid("file cannot be opened"))
+    }
 }
 
 /// Runs `reads` and gives the stamp of every file it read through this
@@ -115,7 +176,7 @@ pub(super) fn read(path: &Path) -> Result<Vec<u8>, AssetError> {
         (256 * 1024 * 1024, AssetError::TooLarge("import file"))
     };
     note_read(path);
-    let file = File::open(path).map_err(|_| AssetError::invalid("file cannot be opened"))?;
+    let file = open_file_checked(path, Some(limit))?;
     if (wav || mp3) && file.metadata().is_ok_and(|metadata| metadata.len() > limit) {
         return Err(size_error);
     }
@@ -134,7 +195,7 @@ fn read_image(path: &Path) -> Result<Vec<u8>, AssetError> {
     // Reserve fallibly, including when the file grows while being read;
     // format and pixel-layout validation belongs to import_texture::decode.
     note_read(path);
-    let mut file = File::open(path).map_err(|_| AssetError::invalid("file cannot be opened"))?;
+    let mut file = open_file_checked(path, Some(256 * 1024 * 1024))?;
     let size = file
         .metadata()
         .ok()
@@ -163,7 +224,12 @@ fn read_mesh(path: &Path) -> Result<Vec<u8>, AssetError> {
 
 fn read_document(path: &Path, external: bool) -> Result<Vec<u8>, AssetError> {
     note_read(path);
-    let mut file = File::open(path).map_err(|_| AssetError::invalid("file cannot be opened"))?;
+    let max_doc = if external {
+        Some(aurora_assets::import_gltf::MAX_EXTERNAL_BYTES)
+    } else {
+        Some(256 * 1024 * 1024)
+    };
+    let mut file = open_file_checked(path, max_doc)?;
     let size = file
         .metadata()
         .ok()
@@ -247,11 +313,8 @@ fn relative_path(root: &Path, uri: &str) -> Result<PathBuf, AssetError> {
     if decoded.contains(':') || decoded.starts_with(['/', '\\']) {
         return Err(AssetError::invalid("resource must be a relative file"));
     }
-    let target = root
-        .join(decoded)
-        .canonicalize()
-        .map_err(|_| AssetError::invalid("glTF resource not found"))?;
-    Ok(target)
+    let joined = root.join(decoded);
+    check_confined_path(&joined).map_err(|_| AssetError::invalid("glTF resource not found or outside allowed directory"))
 }
 fn relative(root: &Path, uri: &str) -> Result<Vec<u8>, AssetError> {
     read_document(&relative_path(root, uri)?, true)
@@ -259,6 +322,7 @@ fn relative(root: &Path, uri: &str) -> Result<Vec<u8>, AssetError> {
 fn collada_image_path(root: &Path, uri: &str) -> Result<PathBuf, AssetError> {
     // LLDAELoader accepts both relative texture paths and exporter file URIs.
     // Only local files are resolved; remote/UNC resources never trigger I/O.
+    let confined = CONFINED_ROOTS.with(|slot| slot.borrow().is_some());
     let raw = uri.strip_prefix("file:///").or_else(|| uri.strip_prefix("file:/")).unwrap_or(uri);
     let decoded = decode_uri(raw)?;
     if decoded.starts_with(['/', '\\']) || decoded.contains("://") {
@@ -266,6 +330,9 @@ fn collada_image_path(root: &Path, uri: &str) -> Result<PathBuf, AssetError> {
     }
     let path = PathBuf::from(decoded);
     if path.is_absolute() {
+        if confined {
+            return Err(AssetError::invalid("absolute texture URI refused during confined import"));
+        }
         path.canonicalize().map_err(|_| AssetError::invalid("texture resource not found"))
     } else {
         relative_path(root, raw)
@@ -509,7 +576,25 @@ fn load_read(
                 }
             }
             for (level, candidate) in lods::candidates(path, prefs) {
-                if candidate.is_file() {
+                let confined_ok = if CONFINED_ROOTS.with(|slot| slot.borrow().is_some()) {
+                    if !std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
+                        continue;
+                    }
+                    match check_confined_path(&candidate) {
+                        Ok(canon) => Some(canon),
+                        Err(err) => {
+                            Arc::make_mut(&mut draft.scene)
+                                .warnings
+                                .push(format!("skipped companion '{}': {err}", candidate.display()));
+                            None
+                        }
+                    }
+                } else if candidate.is_file() {
+                    Some(candidate)
+                } else {
+                    None
+                };
+                if let Some(candidate) = confined_ok {
                     match read(&candidate)
                         .and_then(|data| mesh_scene(&candidate, &data, local && prefs.local_assume_meters, None, prefs.mesh_model_limit))
                     {
@@ -1163,6 +1248,7 @@ impl Imports {
                 self.choice,
                 self.choice == Choice::Local,
                 Selection::Files(Some(Choice::Bulk)),
+                None,
             );
         }
     }
@@ -1177,14 +1263,22 @@ impl Imports {
         if self.busy() {
             return;
         }
-        self.load_files(jobs, ctx, options, choice, choice == Choice::Local, Selection::Files(Some(choice)));
+        self.load_files(
+            jobs,
+            ctx,
+            options,
+            choice,
+            choice == Choice::Local,
+            Selection::Files(Some(choice)),
+            None,
+        );
     }
     pub fn choose_folder(&mut self, jobs: &crate::scene::jobs::Jobs, ctx: &egui::Context, options: import_texture::Options) {
         if self.busy() || self.pending_files.is_some() {
             return;
         }
         self.select_type(Choice::Bulk);
-        self.load_files(jobs, ctx, options, Choice::Bulk, false, Selection::Folder);
+        self.load_files(jobs, ctx, options, Choice::Bulk, false, Selection::Folder, None);
     }
     /// The texture picker's Local tab "Add" (LLFloaterTexturePicker::onBtnAdd,
     /// indra/newview/lltexturectrl.cpp): images, or the materials of glTF
@@ -1201,7 +1295,7 @@ impl Imports {
             return;
         }
         let choice = if materials { Choice::Material } else { Choice::Texture };
-        self.load_files(jobs, ctx, options, choice, true, Selection::Files(None));
+        self.load_files(jobs, ctx, options, choice, true, Selection::Files(None), None);
         self.picker_files = true;
     }
     /// The Local tab's "Upload" (onBtnUpload): the importer opens on the
@@ -1219,12 +1313,14 @@ impl Imports {
         let path = entry.path.clone();
         self.open(choice);
         if !self.busy() {
-            self.load_files(jobs, ctx, options, choice, false, Selection::Paths(vec![path]));
+            self.load_files(jobs, ctx, options, choice, false, Selection::Paths(vec![path]), None);
         }
     }
-    /// Loads explicit file `paths` on the background job pool without opening a native file dialog.
-    /// Returns `false` if another file load or native picker is already in flight.
-    pub(crate) fn load_paths(
+    /// Loads explicit file `paths` on the background job pool while confining all
+    /// primary and secondary file reads (glTF buffers/images, COLLADA `<init_from>`,
+    /// and companion `_LOD*`/`_PHYS` files) to `allowed_roots` without following symlinks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_paths_confined(
         &mut self,
         jobs: &crate::scene::jobs::Jobs,
         ctx: &egui::Context,
@@ -1232,10 +1328,12 @@ impl Imports {
         choice: Choice,
         local: bool,
         paths: Vec<PathBuf>,
+        allowed_roots: Vec<PathBuf>,
     ) -> bool {
-        self.load_files(jobs, ctx, options, choice, local, Selection::Paths(paths))
+        self.load_files(jobs, ctx, options, choice, local, Selection::Paths(paths), Some(allowed_roots))
     }
     /// Loads `paths`, or the files chosen in a dialog filtered on `choice`.
+    #[allow(clippy::too_many_arguments)]
     fn load_files(
         &mut self,
         jobs: &crate::scene::jobs::Jobs,
@@ -1244,6 +1342,7 @@ impl Imports {
         choice: Choice,
         local: bool,
         selection: Selection,
+        confined_roots: Option<Vec<PathBuf>>,
     ) -> bool {
         if self.pending_files.is_some() {
             return false;
@@ -1289,9 +1388,14 @@ impl Imports {
                 }
             };
             if paths.len() == 1 && paths[0].is_dir() {
+                if confined_roots.is_some() {
+                    return Vec::new();
+                }
                 return load_folder_within(&paths[0], &prefs, options, sound_limit, budget);
             }
-            load_paths_within(paths, choice, options, sound_limit, &prefs, local, filters, budget)
+            with_confined_roots(confined_roots, || {
+                load_paths_within(paths, choice, options, sound_limit, &prefs, local, filters, budget)
+            })
         };
         if native {
             file_picker::spawn(request, tx, wake, work);

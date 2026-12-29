@@ -1353,6 +1353,7 @@ mod tests {
             two_sided: false,
             repeats: 1.0,
             glow: false,
+            shines: false,
             pass: crate::scene::Pass::Opaque,
             glow_pool: false,
             rez_glow: false,

@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const MAX_AUDIT_ENTRIES: usize = 500;
 const MAX_AUDIT_ERROR_CHARS: usize = 256;
@@ -62,6 +64,8 @@ pub struct AuditLog {
     state: Mutex<AuditState>,
     file_tx: Option<std::sync::mpsc::SyncSender<String>>,
     writer_thread: Option<std::thread::JoinHandle<()>>,
+    writer_done: Arc<(StdMutex<bool>, Condvar)>,
+    dropped_count: Arc<AtomicU64>,
 }
 
 impl Default for AuditLog {
@@ -74,7 +78,21 @@ impl Drop for AuditLog {
     fn drop(&mut self) {
         drop(self.file_tx.take());
         if let Some(handle) = self.writer_thread.take() {
-            let _ = handle.join();
+            let (lock, cv) = &*self.writer_done;
+            let finished = match lock.lock() {
+                Ok(guard) => {
+                    let (guard, _) = cv
+                        .wait_timeout_while(guard, Duration::from_secs(2), |done| !*done)
+                        .unwrap_or_else(|e| e.into_inner());
+                    *guard
+                }
+                Err(e) => *e.into_inner(),
+            };
+            if finished || handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                log::warn!("mcp audit writer thread did not finish within 2s during shutdown; detaching");
+            }
         }
     }
 }
@@ -88,12 +106,23 @@ impl AuditLog {
     }
 
     pub fn new(file_path: Option<PathBuf>) -> Self {
+        let dropped_count = Arc::new(AtomicU64::new(0));
+        let writer_done = Arc::new((StdMutex::new(false), Condvar::new()));
         let (file_tx, writer_thread) = match file_path {
             Some(path) => {
                 let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1024);
+                let dropped_bg = Arc::clone(&dropped_count);
+                let done_bg = Arc::clone(&writer_done);
                 let handle = std::thread::Builder::new()
                     .name("aurora-mcp-audit".to_owned())
-                    .spawn(move || audit_writer_loop(path, rx))
+                    .spawn(move || {
+                        audit_writer_loop(path, rx, dropped_bg);
+                        let (lock, cv) = &*done_bg;
+                        if let Ok(mut done) = lock.lock() {
+                            *done = true;
+                            cv.notify_all();
+                        }
+                    })
                     .ok();
                 (handle.is_some().then_some(tx), handle)
             }
@@ -106,7 +135,15 @@ impl AuditLog {
             }),
             file_tx,
             writer_thread,
+            writer_done,
+            dropped_count,
         }
+    }
+
+    /// Number of JSONL file records dropped because the background writer queue
+    /// was full or disconnected.
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_count.load(Ordering::Relaxed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -147,8 +184,12 @@ impl AuditLog {
         };
         if let Some(tx) = &self.file_tx
             && let Ok(line) = serde_json::to_string(&entry)
+            && let Err(err) = tx.try_send(line)
         {
-            let _ = tx.try_send(line);
+            let dropped = self.dropped_count.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped == 1 || dropped.is_power_of_two() || dropped.is_multiple_of(100) {
+                log::warn!("mcp audit writer dropped {dropped} JSONL record(s): {err}");
+            }
         }
         entry
     }
@@ -162,18 +203,25 @@ impl AuditLog {
         limit: usize,
     ) -> (Vec<AuditEntry>, u64) {
         let limit = limit.clamp(1, 200);
-        let min_seq = after.unwrap_or(0);
         let st = self.state.lock();
-        let matched: Vec<AuditEntry> = st
-            .entries
-            .iter()
-            .filter(|e| e.seq > min_seq)
-            .filter(|e| tool_filter.is_none_or(|t| e.tool.eq_ignore_ascii_case(t)))
-            .filter(|e| session_filter.is_none_or(|s| e.session_id == s))
-            .filter(|e| outcome_filter.is_none_or(|o| e.outcome.eq_ignore_ascii_case(o)))
-            .take(limit)
-            .cloned()
-            .collect();
+        let matches = |e: &&AuditEntry| {
+            tool_filter.is_none_or(|t| e.tool.eq_ignore_ascii_case(t))
+                && session_filter.is_none_or(|s| e.session_id == s)
+                && outcome_filter.is_none_or(|o| e.outcome.eq_ignore_ascii_case(o))
+        };
+        let matched: Vec<AuditEntry> = if let Some(min_seq) = after {
+            st.entries
+                .iter()
+                .filter(|e| e.seq > min_seq)
+                .filter(matches)
+                .take(limit)
+                .cloned()
+                .collect()
+        } else {
+            let mut newest: Vec<AuditEntry> = st.entries.iter().rev().filter(matches).take(limit).cloned().collect();
+            newest.reverse();
+            newest
+        };
         (matched, st.next_seq)
     }
 
@@ -187,16 +235,36 @@ impl AuditLog {
     }
 }
 
-fn create_user_only_dir(path: &std::path::Path) -> std::io::Result<()> {
-    if path.exists() {
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "audit directory path is not a regular directory",
-            ));
+pub(crate) fn is_reparse_point_meta(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+pub(crate) fn create_user_only_dir(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || is_reparse_point_meta(&meta) || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "directory path is not a regular directory",
+                ));
+            }
+            #[cfg(windows)]
+            {
+                windows_perms::tighten_existing_dir_dacl(path)?;
+            }
+            return Ok(());
         }
-        return Ok(());
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -224,10 +292,10 @@ fn create_user_only_dir(path: &std::path::Path) -> std::io::Result<()> {
 
 fn open_audit_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() || is_reparse_point_meta(&meta) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "refusing to write audit log through a symlink",
+                "refusing to write audit log through a symlink or reparse point",
             ));
         }
         if !meta.file_type().is_file() {
@@ -269,30 +337,41 @@ fn open_audit_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(windows)]
-mod windows_perms {
+pub(crate) mod windows_perms {
     use std::ffi::c_void;
     use std::fs;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetSecurityInfo,
     };
-    use windows_sys::Win32::Security::{GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
-    use windows_sys::Win32::Storage::FileSystem::{CreateDirectoryW, CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, OPEN_ALWAYS};
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+        OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     struct Local(*mut c_void);
     impl Drop for Local {
         fn drop(&mut self) {
-            // SAFETY: allocated by LocalAlloc via Windows security conversion APIs.
-            unsafe { LocalFree(self.0) };
+            if !self.0.is_null() {
+                // SAFETY: allocated by LocalAlloc via Windows security APIs.
+                unsafe { LocalFree(self.0) };
+            }
         }
     }
 
-    fn user_sid() -> io::Result<String> {
+    fn current_user_sid_buf() -> io::Result<([usize; 32], String)> {
         let mut token = std::ptr::null_mut();
         // SAFETY: pseudo-handle for current process and valid out pointer.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -341,7 +420,11 @@ mod windows_perms {
         if !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected user SID"));
         }
-        Ok(sid)
+        Ok((storage, sid))
+    }
+
+    pub(crate) fn user_sid() -> io::Result<String> {
+        current_user_sid_buf().map(|(_, sid)| sid)
     }
 
     fn descriptor(text: &str) -> io::Result<Local> {
@@ -356,7 +439,138 @@ mod windows_perms {
         Ok(Local(desc))
     }
 
-    pub(super) fn create_user_only_dir(path: &Path) -> io::Result<()> {
+    fn handle_file_info(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid handle and aligned output struct.
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    fn apply_dacl_from_sddl(handle: windows_sys::Win32::Foundation::HANDLE, sddl: &str) -> io::Result<()> {
+        let desc = descriptor(sddl)?;
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: desc is a valid security descriptor owned by Local.
+        if unsafe { GetSecurityDescriptorDacl(desc.0, &mut present, &mut dacl, &mut defaulted) } == 0 || present == 0 || dacl.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: handle and dacl are valid for the duration of SetSecurityInfo.
+        let status = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        drop(desc);
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    }
+
+    fn handle_owned_by_current_user(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<bool> {
+        let (storage, _) = current_user_sid_buf()?;
+        // SAFETY: storage holds a valid TOKEN_USER header from current_user_sid_buf.
+        let my_sid: PSID = unsafe { (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        let mut owner_sid: PSID = std::ptr::null_mut();
+        let mut sd = std::ptr::null_mut();
+        // SAFETY: valid handle and out pointers; sd is freed via Local on drop.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let _sd_guard = Local(sd);
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        if owner_sid.is_null() {
+            return Ok(false);
+        }
+        // SAFETY: both SIDs are valid while storage and _sd_guard remain alive.
+        Ok(unsafe { EqualSid(owner_sid, my_sid) } != 0)
+    }
+
+    pub(crate) fn is_dir_owned_by_current_user(path: &Path) -> bool {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: null-terminated UTF-16 path.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        // SAFETY: CreateFileW returned an owned handle.
+        let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let Ok(info) = handle_file_info(owned.as_raw_handle()) else {
+            return false;
+        };
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return false;
+        }
+        handle_owned_by_current_user(owned.as_raw_handle()).unwrap_or(false)
+    }
+
+    pub(crate) fn tighten_existing_dir_dacl(path: &Path) -> io::Result<()> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: null-terminated UTF-16 path.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: CreateFileW returned an owned handle.
+        let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let info = handle_file_info(owned.as_raw_handle())?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory path is a reparse point or not a directory",
+            ));
+        }
+        if !handle_owned_by_current_user(owned.as_raw_handle())? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to use directory not owned by current user",
+            ));
+        }
+        let sid = user_sid()?;
+        apply_dacl_from_sddl(owned.as_raw_handle(), &format!("D:P(A;OICI;FA;;;{sid})"))
+    }
+
+    pub(crate) fn create_user_only_dir(path: &Path) -> io::Result<()> {
         let sid = user_sid()?;
         let desc = descriptor(&format!("D:P(A;OICI;FA;;;{sid})"))?;
         let attrs = SECURITY_ATTRIBUTES {
@@ -371,14 +585,14 @@ mod windows_perms {
         if ok == 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
-                return Ok(());
+                return tighten_existing_dir_dacl(path);
             }
             return Err(err);
         }
         Ok(())
     }
 
-    pub(super) fn open_user_only_append(path: &Path) -> io::Result<fs::File> {
+    pub(crate) fn create_user_only_new_file(path: &Path) -> io::Result<fs::File> {
         let sid = user_sid()?;
         let desc = descriptor(&format!("D:P(A;;FA;;;{sid})"))?;
         let attrs = SECURITY_ATTRIBUTES {
@@ -391,11 +605,11 @@ mod windows_perms {
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                FILE_APPEND_DATA,
-                0,
+                FILE_GENERIC_WRITE,
+                FILE_SHARE_READ,
                 &attrs,
-                OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                 std::ptr::null_mut(),
             )
         };
@@ -404,7 +618,111 @@ mod windows_perms {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: CreateFileW succeeded and returned an owned handle.
-        Ok(unsafe { fs::File::from_raw_handle(handle) })
+        let file = unsafe { fs::File::from_raw_handle(handle) };
+        let info = handle_file_info(file.as_raw_handle())?;
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to write through reparse point or directory",
+            ));
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn open_user_only_append(path: &Path) -> io::Result<fs::File> {
+        let sid = user_sid()?;
+        let sddl = format!("D:P(A;;FA;;;{sid})");
+        let desc = descriptor(&sddl)?;
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: desc.0,
+            bInheritHandle: 0,
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: null-terminated path and attributes whose descriptor outlives call.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_APPEND_DATA | WRITE_DAC | READ_CONTROL,
+                FILE_SHARE_READ,
+                &attrs,
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        drop(desc);
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: CreateFileW succeeded and returned an owned handle.
+        let file = unsafe { fs::File::from_raw_handle(handle) };
+        let info = handle_file_info(file.as_raw_handle())?;
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to append audit log through reparse point or directory",
+            ));
+        }
+        apply_dacl_from_sddl(file.as_raw_handle(), &sddl)?;
+        Ok(file)
+    }
+
+    pub(crate) fn open_readonly_no_reparse(path: &Path) -> io::Result<fs::File> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: null-terminated UTF-16 path.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: CreateFileW succeeded and returned an owned handle.
+        let file = unsafe { fs::File::from_raw_handle(handle) };
+        let info = handle_file_info(file.as_raw_handle())?;
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to read reparse point or directory",
+            ));
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn verify_handle_identity(file: &fs::File, canonical_path: &Path) -> io::Result<()> {
+        let mut buf = vec![0u16; 512];
+        loop {
+            // SAFETY: valid handle and writable UTF-16 buffer.
+            let len = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0) };
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (len as usize) < buf.len() {
+                buf.truncate(len as usize);
+                break;
+            }
+            buf.resize(len as usize + 1, 0);
+        }
+        let final_path = PathBuf::from(String::from_utf16_lossy(&buf));
+        let norm = |p: &Path| {
+            let s = p.to_string_lossy();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase()
+        };
+        if norm(&final_path) != norm(canonical_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "file identity changed concurrently during open",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -451,6 +769,7 @@ fn flush_audit_batch(
     dir_created: &mut bool,
     writer: &mut Option<std::io::BufWriter<std::fs::File>>,
     pending: &mut Vec<String>,
+    dropped_count: &AtomicU64,
 ) {
     if pending.is_empty() {
         return;
@@ -464,6 +783,7 @@ fn flush_audit_batch(
             if pending.len() > MAX_PENDING_AUDIT_LINES {
                 let excess = pending.len() - MAX_PENDING_AUDIT_LINES;
                 pending.drain(0..excess);
+                dropped_count.fetch_add(excess as u64, Ordering::Relaxed);
                 log::warn!("mcp audit: dropped {excess} oldest buffered lines after persistent write failure");
             }
             return;
@@ -477,7 +797,7 @@ fn flush_audit_batch(
     }
 }
 
-fn audit_writer_loop(path: PathBuf, rx: std::sync::mpsc::Receiver<String>) {
+fn audit_writer_loop(path: PathBuf, rx: std::sync::mpsc::Receiver<String>, dropped_count: Arc<AtomicU64>) {
     let mut dir_created = false;
     let mut writer: Option<std::io::BufWriter<std::fs::File>> = None;
     let mut pending = Vec::new();
@@ -486,9 +806,17 @@ fn audit_writer_loop(path: PathBuf, rx: std::sync::mpsc::Receiver<String>) {
         while let Ok(next_line) = rx.try_recv() {
             pending.push(next_line);
         }
-        flush_audit_batch(&path, &mut dir_created, &mut writer, &mut pending);
+        flush_audit_batch(&path, &mut dir_created, &mut writer, &mut pending, &dropped_count);
     }
-    flush_audit_batch(&path, &mut dir_created, &mut writer, &mut pending);
+    flush_audit_batch(&path, &mut dir_created, &mut writer, &mut pending, &dropped_count);
+    if !pending.is_empty() {
+        dropped_count.fetch_add(pending.len() as u64, Ordering::Relaxed);
+        log::warn!(
+            "mcp audit: dropped {} unflushed line(s) on shutdown for {}",
+            pending.len(),
+            path.display()
+        );
+    }
     if let Some(w) = writer.as_mut()
         && let Err(e) = w.flush()
     {
@@ -532,7 +860,34 @@ mod tests {
         let (all_capped, total) = log.read(None, None, None, None, 200);
         assert_eq!(total, (MAX_AUDIT_ENTRIES + 28) as u64);
         assert_eq!(all_capped.len(), 200);
-        assert!(all_capped[0].seq > 20);
+        assert_eq!(all_capped.last().unwrap().seq, total, "after: None must return newest entries");
+        assert_eq!(all_capped.first().unwrap().seq, total - 199);
+
+        // Forward pagination with explicit `after` continues in ascending order.
+        let (paged, _) = log.read(Some(total - 205), None, None, None, 5);
+        assert_eq!(paged.len(), 5);
+        assert_eq!(paged[0].seq, total - 204);
+        assert_eq!(paged[4].seq, total - 200);
+    }
+
+    #[test]
+    fn audit_tracks_dropped_records_when_writer_queue_is_full() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<String>(1);
+        let log = AuditLog {
+            state: Mutex::new(AuditState {
+                next_seq: 0,
+                entries: VecDeque::with_capacity(MAX_AUDIT_ENTRIES),
+            }),
+            file_tx: Some(tx),
+            writer_thread: None,
+            writer_done: Arc::new((StdMutex::new(true), Condvar::new())),
+            dropped_count: Arc::new(AtomicU64::new(0)),
+        };
+        log.record("s1", "prim_rez_new", &json!({}), true, false, "ok", 1, None);
+        assert_eq!(log.dropped_records(), 0);
+        log.record("s1", "prim_rez_new", &json!({}), true, false, "ok", 1, None);
+        log.record("s1", "prim_rez_new", &json!({}), true, false, "ok", 1, None);
+        assert_eq!(log.dropped_records(), 2);
     }
 
     #[test]

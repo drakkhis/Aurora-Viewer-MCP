@@ -556,7 +556,22 @@ fn tokenize_and_check_delimiters(source: &str, luau: bool, diags: &mut Vec<LintD
                     i += 1;
                     col += 1;
                     if i < len {
-                        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                        if luau && bytes[i] == b'z' {
+                            // Luau `\z` skips the escape and any following ASCII
+                            // whitespace, including line breaks.
+                            i += 1;
+                            col += 1;
+                            while i < len {
+                                match bytes[i] {
+                                    b'\n' | b'\r' => advance_nl(&mut i, &mut line, &mut col, bytes),
+                                    b' ' | b'\t' | 0x0B | 0x0C => {
+                                        i += 1;
+                                        col += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        } else if bytes[i] == b'\n' || bytes[i] == b'\r' {
                             advance_nl(&mut i, &mut line, &mut col, bytes);
                         } else {
                             i += 1;
@@ -790,9 +805,14 @@ fn check_lsl_tokens(tokens: &[Token], byte_len: usize, target: &str, diags: &mut
                     let next_is_adj_lt = tokens
                         .get(i + 1)
                         .is_some_and(|next| matches!(next.kind, TokKind::Punct('<')) && next.line == tok.line && tok.col + 1 == next.col);
+                    let after_vec_or_rot_cast = i >= 3
+                        && matches!(tokens[i - 1].kind, TokKind::Punct(')'))
+                        && matches!(&tokens[i - 2].kind, TokKind::Ident(ty) if matches!(ty.as_str(), "vector" | "rotation"))
+                        && matches!(tokens[i - 3].kind, TokKind::Punct('('));
                     let starts_vec = !prev_is_adj_lt
                         && !next_is_adj_lt
                         && (i == 0
+                            || after_vec_or_rot_cast
                             || matches!(
                                 tokens[i - 1].kind,
                                 TokKind::Punct('(' | ',' | '[' | '=' | '+' | '-' | '*' | '/' | '%' | '!' | '&' | '|' | '^' | ':' | '?')
@@ -927,17 +947,31 @@ fn check_luau_tokens(tokens: &[Token], diags: &mut Vec<LintDiagnostic>) {
     while i < tokens.len() {
         let tok = &tokens[i];
         if let TokKind::Ident(ident) = &tok.kind {
-            let after_member = i > 0 && matches!(tokens[i - 1].kind, TokKind::Punct(':' | '.'));
+            let prev_is_adj_double = |ch: char| {
+                i >= 2
+                    && matches!(tokens[i - 1].kind, TokKind::Punct(c) if c == ch)
+                    && matches!(tokens[i - 2].kind, TokKind::Punct(c) if c == ch)
+                    && tokens[i - 2].line == tokens[i - 1].line
+                    && tokens[i - 2].col + 1 == tokens[i - 1].col
+            };
+            let prev_is_concat = prev_is_adj_double('.');
+            let prev_is_type_cast = prev_is_adj_double(':');
+            let after_member = i > 0
+                && ((matches!(tokens[i - 1].kind, TokKind::Punct('.')) && !prev_is_concat)
+                    || (matches!(tokens[i - 1].kind, TokKind::Punct(':')) && !prev_is_type_cast));
             if !after_member {
                 match ident.as_str() {
                     "if" => {
                         let is_expr = i > 0
-                            && match &tokens[i - 1].kind {
-                                TokKind::Punct('=' | '(' | '[' | '{' | ',' | '+' | '-' | '*' | '/' | '%' | '^' | '<' | '>' | '~') => true,
-                                TokKind::Ident(prev) if matches!(prev.as_str(), "return" | "and" | "or" | "not") => true,
-                                TokKind::Ident(prev) if matches!(prev.as_str(), "then" | "else" | "elseif") => last_if_was_expr,
-                                _ => false,
-                            };
+                            && (prev_is_concat
+                                || match &tokens[i - 1].kind {
+                                    TokKind::Punct('=' | '(' | '[' | '{' | ',' | '+' | '-' | '*' | '/' | '%' | '^' | '<' | '>' | '~') => {
+                                        true
+                                    }
+                                    TokKind::Ident(prev) if matches!(prev.as_str(), "return" | "and" | "or" | "not") => true,
+                                    TokKind::Ident(prev) if matches!(prev.as_str(), "then" | "else" | "elseif") => last_if_was_expr,
+                                    _ => false,
+                                });
                         last_if_was_expr = is_expr;
                         if !is_expr {
                             blocks.push(("if", tok.line, tok.col));
@@ -1117,6 +1151,10 @@ default
             "luau",
         );
         assert!(if_expr.ok, "{:?}", if_expr.diagnostics);
+
+        // Luau `\z` skips arbitrary whitespace including newlines inside quoted strings.
+        let z_escape = lint_script("local msg = \"hello \\z\n    \tworld\"\nlocal single = 'a\\z\r\n  b'\n", "luau");
+        assert!(z_escape.ok, "{:?}", z_escape.diagnostics);
     }
 
     #[test]
@@ -1178,5 +1216,19 @@ default
             "built-in call inside top-level user function must be checked: {:?}",
             top_fn_bad.diagnostics
         );
+
+        // LSL (vector)<...> and (rotation)<...> casts must not split commas as extra call args.
+        let cast_vec = lint_script(
+            "default { state_entry() { llSetPos((vector)<1.0, 2.0, 3.0>); llSetRot((rotation)<0.0, 0.0, 0.0, 1.0>); } }",
+            "mono",
+        );
+        assert!(cast_vec.ok && cast_vec.warning_count == 0, "{:?}", cast_vec.diagnostics);
+
+        // Luau `..`, `...`, and `::` must not suppress block keywords or break `.. if ... then ... else ...`.
+        let luau_ops = lint_script(
+            "local function f(...)\n  local s = \"pre:\" .. if true then \"a\" else \"b\"\n  local n = (1 :: any)\n  return s, n, ...\nend\n",
+            "luau",
+        );
+        assert!(luau_ops.ok, "{:?}", luau_ops.diagnostics);
     }
 }

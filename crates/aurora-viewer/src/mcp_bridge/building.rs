@@ -11,7 +11,7 @@ use aurora_net::build::{BuildCmd, TransformUpdate};
 use aurora_prim::extra::{
     FlexibleParams, LightParams, PARAMS_FLEXIBLE, PARAMS_LIGHT, PARAMS_SCULPT, pack_flexible, pack_light, pack_sculpt,
 };
-use aurora_prim::params::{LL_SCULPT_FLAG_INVERT, LL_SCULPT_FLAG_MIRROR, SculptParams};
+use aurora_prim::params::{LL_PCODE_PATH_FLEXIBLE, LL_PCODE_PATH_LINE, LL_SCULPT_FLAG_INVERT, LL_SCULPT_FLAG_MIRROR, SculptParams};
 
 pub(super) struct PendingDuplicate {
     region: RegionHandle,
@@ -23,7 +23,7 @@ pub(super) struct PendingDuplicate {
     last_polled: Option<Instant>,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 pub(super) struct PendingMediaEdit {
@@ -35,7 +35,7 @@ pub(super) struct PendingMediaEdit {
     spec: Value,
     started: Instant,
     deadline: Duration,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,12 +74,14 @@ struct PrimSnapshot {
     legacy_faces: Vec<(u8, Uuid, Option<crate::scene::legacy_mat::LegacyMaterial>)>,
     was_animated_mesh: bool,
     num_faces: usize,
+    touched_te: bool,
     touched_metadata: bool,
     touched_physics_params: bool,
     touched_animated_mesh: bool,
     touched_media: bool,
     touched_gltf: bool,
     touched_legacy: bool,
+    touched_legacy_faces: Vec<u8>,
     /// True when a root transform moved the entire linkset (`linked: true`).
     linked_root_moved: bool,
     /// True when a root transform also ran with `root_only: true` (`linked: false`).
@@ -522,18 +524,35 @@ impl App {
             }
         }
 
+        let check_vec3 = |v: Option<[f32; 3]>, name: &str| -> Result<(), McpError> {
+            if let Some(arr) = v
+                && !arr.iter().all(|c| c.is_finite())
+            {
+                return Err(McpError::InvalidParams(format!("'{name}' must contain only finite numbers")));
+            }
+            Ok(())
+        };
+        check_vec3(translate, "translate")?;
+        check_vec3(rotate_deg, "rotate_deg")?;
+        check_vec3(pivot, "pivot")?;
+        check_vec3(scale_factor, "scale_factor")?;
+
         let computed = compute_group_transforms(&targets, translate, rotate_deg, pivot, scale_factor);
         let mut updates = Vec::with_capacity(computed.len());
-        for (i, (upd, new_pos, new_rot, new_scale)) in computed.into_iter().enumerate() {
+        let mut new_poses = Vec::with_capacity(computed.len());
+        for (upd, new_pos, new_rot, new_scale) in computed {
             updates.push(upd);
+            new_poses.push((new_pos, new_rot, new_scale));
+        }
+
+        self.mcp_send(NetCommand::Build(BuildCmd::Transform { handle, updates }))?;
+        for (i, (new_pos, new_rot, new_scale)) in new_poses.into_iter().enumerate() {
             if let Some(o) = self.world.objects.get_mut(target_idxs[i]) {
                 o.position = new_pos;
                 o.rotation = new_rot;
                 o.scale = new_scale;
             }
         }
-
-        self.mcp_send(NetCommand::Build(BuildCmd::Transform { handle, updates }))?;
         Ok(ViewerResponse::Json(json!({
             "ok": true,
             "transformed_count": target_idxs.len(),
@@ -619,6 +638,93 @@ impl App {
                 }
             }
 
+            // Preflight referenced inventory assets BEFORE any mutation: validate
+            // ownership/permissions/type and refuse no-copy items whose consumption
+            // cannot be rolled back if a later op fails.
+            let preflight_assets: Vec<(Option<&Value>, i32, &str)> = match kind {
+                "shape" => vec![(op.get("texture_id"), 0, "texture")],
+                "material" => vec![(op.get("texture_id"), 0, "texture"), (op.get("material_id"), 57, "material")],
+                "gltf_material" => vec![
+                    (op.get("asset_id").or_else(|| op.get("material_id")), 57, "material"),
+                    (op.get("base_color_texture"), 0, "texture"),
+                    (op.get("normal_texture"), 0, "texture"),
+                    (op.get("metallic_roughness_texture"), 0, "texture"),
+                    (op.get("emissive_texture"), 0, "texture"),
+                ],
+                _ => Vec::new(),
+            };
+            for (raw_val, expected_type, kind_label) in preflight_assets {
+                let Some(val) = raw_val.filter(|v| !v.is_null()) else {
+                    continue;
+                };
+                let uuid = parse_uuid_value(val, kind_label)?;
+                let (_, to_admit) = self.resolve_prim_asset_candidate(idx, uuid, expected_type, kind_label)?;
+                if let Some(item_id) = to_admit
+                    && self.world.god_level == 0
+                    && let Some(item) = self.world.inventory.items.get(&item_id)
+                {
+                    let mask = crate::world::inventory::actions::agent_mask(item, self.world.agent_id);
+                    if (mask & crate::world::inventory::actions::COPY) == 0 {
+                        return Err(McpError::PermissionDenied(format!(
+                            "op[{i}]: no-copy {kind_label} '{}' cannot be used inside build_transaction because rollback cannot restore consumed no-copy items",
+                            item.name
+                        )));
+                    }
+                }
+            }
+
+            // Preflight legacy face materials BEFORE any mutation so an uncached
+            // material triggers a region fetch cleanly without partial commits.
+            let mut op_legacy_faces: Vec<u8> = Vec::new();
+            if kind == "material" && op.get("alpha_mode").is_some() {
+                let faces_here = num_faces.min(aurora_prim::te::MAX_TES);
+                let face_opt = parse_tx_face_i32(op.get("face"))?;
+                let target_faces: Vec<usize> = match face_opt {
+                    Some(f) if f >= 0 && (f as usize) < faces_here => vec![f as usize],
+                    Some(f) if f >= 0 => {
+                        return Err(McpError::InvalidParams(format!(
+                            "op[{i}]: face {f} does not exist: this prim has {faces_here} faces (0..{})",
+                            faces_here - 1
+                        )));
+                    }
+                    _ => (0..faces_here).collect(),
+                };
+                let region_cap = self.world.regions.get(&handle).and_then(|r| {
+                    r.caps.get("RenderMaterials").map(|url| crate::scene::legacy_mat::RegionCap {
+                        url,
+                        limits: r.materials_limits,
+                    })
+                });
+                let mut any_loading = false;
+                for &fi in &target_faces {
+                    let face_u8 = fi as u8;
+                    op_legacy_faces.push(face_u8);
+                    let tf_mat_id = self
+                        .world
+                        .objects
+                        .get(idx)
+                        .and_then(|o| o.te.as_ref())
+                        .and_then(|t| t.faces.get(fi))
+                        .map(|tf| tf.material_id)
+                        .unwrap_or_default();
+                    let pending = self
+                        .build
+                        .ui
+                        .legacy_pending
+                        .get(&(obj_uuid, face_u8))
+                        .filter(|(old, _)| *old == tf_mat_id)
+                        .and_then(|(_, m)| m.clone());
+                    if pending.is_none() && !tf_mat_id.is_nil() && self.scene.legacy_mats.get(&tf_mat_id, region_cap).is_none() {
+                        any_loading = true;
+                    }
+                }
+                if any_loading {
+                    return Err(McpError::Internal(format!(
+                        "op[{i}]: existing face material for local_id {local_id} is still loading; requested fetch from region — retry shortly"
+                    )));
+                }
+            }
+
             let snap = snapshots.entry(local_id).or_insert_with(|| {
                 let o = self.world.objects.get(idx).expect("checked");
                 let props = self.build.props.get(&obj_uuid);
@@ -676,12 +782,14 @@ impl App {
                     legacy_faces,
                     was_animated_mesh: super::object_is_animated_mesh(o),
                     num_faces,
+                    touched_te: false,
                     touched_metadata: false,
                     touched_physics_params: false,
                     touched_animated_mesh: false,
                     touched_media: false,
                     touched_gltf: false,
                     touched_legacy: false,
+                    touched_legacy_faces: Vec::new(),
                     linked_root_moved: false,
                     root_only_moved: false,
                     linked_children,
@@ -689,6 +797,11 @@ impl App {
             });
             match kind {
                 "metadata" => snap.touched_metadata = true,
+                "shape" => {
+                    if op.get("color").is_some() || op.get("texture_id").is_some() {
+                        snap.touched_te = true;
+                    }
+                }
                 "transform" => {
                     if op.get("name").is_some() || op.get("description").is_some() {
                         snap.touched_metadata = true;
@@ -714,11 +827,27 @@ impl App {
                 "prim_media" => snap.touched_media = true,
                 "gltf_material" => snap.touched_gltf = true,
                 "material" => {
+                    if op.get("texture_id").is_some()
+                        || op.get("color").is_some()
+                        || op.get("repeats").is_some()
+                        || op.get("offsets").is_some()
+                        || op.get("rotation_rad").is_some()
+                        || op.get("glow").is_some()
+                        || op.get("fullbright").is_some()
+                        || op.get("bump_shiny").is_some()
+                    {
+                        snap.touched_te = true;
+                    }
                     if op.get("material_id").is_some() {
                         snap.touched_gltf = true;
                     }
                     if op.get("alpha_mode").is_some() {
                         snap.touched_legacy = true;
+                        for f in op_legacy_faces {
+                            if !snap.touched_legacy_faces.contains(&f) {
+                                snap.touched_legacy_faces.push(f);
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -925,6 +1054,9 @@ impl App {
             if let Some(te) = &snap.te {
                 o.te = Some(Arc::clone(te));
                 o.material_dirty = true;
+            } else if snap.touched_te {
+                o.te = None;
+                o.material_dirty = true;
             }
         }
         let restore_linked = snap.linked_root_moved && !snap.root_only_moved;
@@ -963,6 +1095,16 @@ impl App {
         if let Some(te) = &snap.te {
             let num_faces = self.build.num_faces(&self.world, snap.idx);
             let packed = aurora_prim::te::pack_texture_entry(te, num_faces);
+            self.send(NetCommand::Build(BuildCmd::SetTextures {
+                handle,
+                local_id: snap.local_id,
+                media_url: snap.media_url.clone(),
+                texture_entry: packed,
+            }));
+        } else if snap.touched_te {
+            let num_faces = self.build.num_faces(&self.world, snap.idx);
+            let default_te = aurora_prim::TextureEntry::default();
+            let packed = aurora_prim::te::pack_texture_entry(&default_te, num_faces);
             self.send(NetCommand::Build(BuildCmd::SetTextures {
                 handle,
                 local_id: snap.local_id,
@@ -1049,15 +1191,20 @@ impl App {
             self.build.gltf_update(&mut self.world, updates);
         }
         if snap.touched_legacy {
-            let mut puts = Vec::with_capacity(snap.legacy_faces.len());
+            let mut puts = Vec::with_capacity(snap.touched_legacy_faces.len());
             for (face_u8, tf_mat_id, legacy) in &snap.legacy_faces {
+                if !snap.touched_legacy_faces.contains(face_u8) {
+                    continue;
+                }
                 self.build
                     .ui
                     .legacy_pending
                     .insert((snap.object_uuid, *face_u8), (*tf_mat_id, legacy.clone()));
                 puts.push((snap.idx, *face_u8, legacy.clone()));
             }
-            self.build.legacy_put(&self.world, puts);
+            if !puts.is_empty() {
+                self.build.legacy_put(&self.world, puts);
+            }
         }
         if snap.touched_animated_mesh {
             let currently_animated = self.world.objects.get(snap.idx).is_some_and(super::object_is_animated_mesh);
@@ -1166,16 +1313,18 @@ impl App {
         })))
     }
 
-    /// Resolve an inventory item (or admitted asset UUID) before applying a texture or
-    /// material to a prim, enforcing attachment RLVa locks and `BuildTool::admit_item`.
-    /// Arbitrary unowned raw asset UUIDs are refused outside built-in defaults, demo, or god mode.
-    pub(super) fn resolve_and_admit_prim_asset(
+    /// Non-consuming preflight resolution for an inventory item (or admitted
+    /// asset UUID) before applying a texture, mesh, or glTF material to a prim.
+    /// Returns `(resolved_asset_uuid, optional_inventory_item_to_admit)` without
+    /// consuming any no-copy item so callers with multiple slots can validate
+    /// and deduplicate all inputs before admitting any item.
+    fn resolve_prim_asset_candidate(
         &mut self,
         idx: usize,
         id: Uuid,
         expected_asset_type: i32,
         kind_label: &str,
-    ) -> Result<Uuid, McpError> {
+    ) -> Result<(Uuid, Option<Uuid>), McpError> {
         if crate::build::contents_drop::attachment_locked(&self.world, idx) {
             return Err(McpError::PermissionDenied("RLVa locks this attachment".into()));
         }
@@ -1191,10 +1340,16 @@ impl App {
                         | MEDIA_TEXTURE
                 ));
         if is_builtin_default {
-            return Ok(id);
+            return Ok((id, None));
         }
         let target_id = crate::world::inventory::actions::original(&self.world.inventory, id).unwrap_or(id);
         if let Some(item) = self.world.inventory.items.get(&target_id).cloned() {
+            if self.mcp_bridge.is_inventory_item_reserved(&target_id) {
+                return Err(McpError::PermissionDenied(format!(
+                    "inventory item '{}' is reserved by an in-flight replacement",
+                    item.name
+                )));
+            }
             if item.asset_type != expected_asset_type {
                 return Err(McpError::InvalidParams(format!(
                     "inventory item '{}' is not a {kind_label} (asset_type {})",
@@ -1202,9 +1357,9 @@ impl App {
                 )));
             }
             self.build
-                .admit_item(&mut self.world, target_id, &[idx])
+                .check_admit_item(&self.world, target_id, &[idx])
                 .map_err(|m| McpError::PermissionDenied(m.to_owned()))?;
-            return Ok(item.asset_id);
+            return Ok((item.asset_id, Some(target_id)));
         }
         // Check if the caller passed a raw asset UUID belonging to an admitted item in inventory.
         let matching_items: Vec<Uuid> = self
@@ -1216,16 +1371,35 @@ impl App {
             .map(|it| it.id)
             .collect();
         for item_id in matching_items {
-            if self.build.admit_item(&mut self.world, item_id, &[idx]).is_ok() {
-                return Ok(id);
+            if !self.mcp_bridge.is_inventory_item_reserved(&item_id) && self.build.check_admit_item(&self.world, item_id, &[idx]).is_ok() {
+                return Ok((id, Some(item_id)));
             }
         }
         if self.demo || self.world.god_level >= crate::world::inventory::actions::GOD_MAINTENANCE {
-            return Ok(id);
+            return Ok((id, None));
         }
         Err(McpError::PermissionDenied(format!(
             "{kind_label} UUID '{id}' is not a built-in default or an admitted item in your inventory"
         )))
+    }
+
+    /// Resolve an inventory item (or admitted asset UUID) before applying a texture or
+    /// material to a prim, enforcing attachment RLVa locks and `BuildTool::admit_item`.
+    /// Arbitrary unowned raw asset UUIDs are refused outside built-in defaults, demo, or god mode.
+    pub(super) fn resolve_and_admit_prim_asset(
+        &mut self,
+        idx: usize,
+        id: Uuid,
+        expected_asset_type: i32,
+        kind_label: &str,
+    ) -> Result<Uuid, McpError> {
+        let (asset_uuid, to_admit) = self.resolve_prim_asset_candidate(idx, id, expected_asset_type, kind_label)?;
+        if let Some(item_id) = to_admit {
+            self.build
+                .admit_item(&mut self.world, item_id, &[idx])
+                .map_err(|m| McpError::PermissionDenied(m.to_owned()))?;
+        }
+        Ok(asset_uuid)
     }
 
     pub(super) fn handle_mcp_prim_set_gltf_material(
@@ -1247,6 +1421,12 @@ impl App {
         let num_faces = self.build.num_faces(&self.world, idx).max(1);
         let faces_here = num_faces.min(aurora_prim::te::MAX_TES);
         let target_faces: Vec<u8> = match face {
+            Some(f) if f < -1 => {
+                return Err(McpError::InvalidParams(format!(
+                    "face {f} out of range (-1 for all faces or 0..{})",
+                    faces_here - 1
+                )));
+            }
             Some(f) if f >= 0 && (f as usize) < faces_here => vec![f as u8],
             Some(f) if f >= 0 => {
                 return Err(McpError::InvalidParams(format!("face {f} out of range (0..{})", faces_here - 1)));
@@ -1254,10 +1434,8 @@ impl App {
             _ => (0..faces_here as u8).collect(),
         };
 
-        let resolved_asset = asset_id
-            .map(|mat| self.resolve_and_admit_prim_asset(idx, mat, 57, "glTF material"))
-            .transpose()?;
-
+        // Parse and validate all scalar/vector/UUID parameters BEFORE resolving
+        // or admitting any inventory asset so invalid inputs never consume no-copy items.
         let alpha_mode = spec.get("alpha_mode").and_then(Value::as_str).map(parse_alpha_mode).transpose()?;
         let base_color = json_f32_4(spec.get("base_color_factor"), "base_color_factor")?;
         let emissive = json_f32_3(spec.get("emissive_factor"), "emissive_factor")?;
@@ -1286,20 +1464,38 @@ impl App {
                 .map(|v| parse_uuid_value(v, "emissive_texture"))
                 .transpose()?,
         ];
-        let tex_slots = [
-            raw_tex_slots[0]
-                .map(|u| self.resolve_and_admit_prim_asset(idx, u, 0, "texture"))
-                .transpose()?,
-            raw_tex_slots[1]
-                .map(|u| self.resolve_and_admit_prim_asset(idx, u, 0, "texture"))
-                .transpose()?,
-            raw_tex_slots[2]
-                .map(|u| self.resolve_and_admit_prim_asset(idx, u, 0, "texture"))
-                .transpose()?,
-            raw_tex_slots[3]
-                .map(|u| self.resolve_and_admit_prim_asset(idx, u, 0, "texture"))
-                .transpose()?,
-        ];
+
+        // Preflight-resolve every referenced asset/texture and deduplicate
+        // inventory item admissions before admitting any no-copy item.
+        let mut items_to_admit: Vec<Uuid> = Vec::new();
+        let mut queue_admit = |item_opt: Option<Uuid>| {
+            if let Some(item_id) = item_opt
+                && !items_to_admit.contains(&item_id)
+            {
+                items_to_admit.push(item_id);
+            }
+        };
+        let resolved_asset = match asset_id {
+            Some(mat) => {
+                let (u, item_opt) = self.resolve_prim_asset_candidate(idx, mat, 57, "glTF material")?;
+                queue_admit(item_opt);
+                Some(u)
+            }
+            None => None,
+        };
+        let mut tex_slots: [Option<Uuid>; 4] = [None; 4];
+        for (slot_i, raw) in raw_tex_slots.into_iter().enumerate() {
+            if let Some(u) = raw {
+                let (resolved_u, item_opt) = self.resolve_prim_asset_candidate(idx, u, 0, "texture")?;
+                queue_admit(item_opt);
+                tex_slots[slot_i] = Some(resolved_u);
+            }
+        }
+        for item_id in items_to_admit {
+            self.build
+                .admit_item(&mut self.world, item_id, &[idx])
+                .map_err(|m| McpError::PermissionDenied(m.to_owned()))?;
+        }
 
         let mut updates = Vec::with_capacity(target_faces.len());
         for f in &target_faces {
@@ -1597,11 +1793,6 @@ impl App {
         }
 
         if clear_sculpt {
-            if let Some(o) = self.world.objects.get_mut(idx) {
-                o.extra.sculpt = None;
-                o.volume.sculpt = None;
-                o.shape_dirty = true;
-            }
             self.mcp_send(NetCommand::Build(BuildCmd::SetExtraParam {
                 handle,
                 local_id,
@@ -1609,17 +1800,16 @@ impl App {
                 in_use: false,
                 data: Vec::new(),
             }))?;
+            if let Some(o) = self.world.objects.get_mut(idx) {
+                o.extra.sculpt = None;
+                o.volume.sculpt = None;
+                o.shape_dirty = true;
+            }
         } else if sculpt_texture.is_some() || sculpt_type.is_some() || invert.is_some() || mirror.is_some() {
-            let resolved_sculpt_texture = sculpt_texture
-                .map(|tex| self.resolve_and_admit_prim_asset(idx, tex, 0, "texture"))
-                .transpose()?;
             let mut sp = self.world.objects.get(idx).and_then(|o| o.extra.sculpt).unwrap_or(SculptParams {
                 texture: Uuid::nil(),
                 sculpt_type: 1,
             });
-            if let Some(tex) = resolved_sculpt_texture {
-                sp.texture = tex;
-            }
             if let Some(st) = sculpt_type {
                 let kind = match st.trim().to_ascii_lowercase().as_str() {
                     "sphere" => 1,
@@ -1630,6 +1820,17 @@ impl App {
                     other => return Err(McpError::InvalidParams(format!("unknown sculpt_type '{other}'"))),
                 };
                 sp.sculpt_type = (sp.sculpt_type & !0x07) | kind;
+            }
+            let (expected_asset_type, kind_label) = if (sp.sculpt_type & 0x07) == 5 {
+                (49, "mesh")
+            } else {
+                (0, "texture")
+            };
+            let resolved_sculpt_texture = sculpt_texture
+                .map(|tex| self.resolve_and_admit_prim_asset(idx, tex, expected_asset_type, kind_label))
+                .transpose()?;
+            if let Some(tex) = resolved_sculpt_texture {
+                sp.texture = tex;
             }
             if let Some(inv) = invert {
                 if inv {
@@ -1645,11 +1846,6 @@ impl App {
                     sp.sculpt_type &= !LL_SCULPT_FLAG_MIRROR;
                 }
             }
-            if let Some(o) = self.world.objects.get_mut(idx) {
-                o.extra.sculpt = Some(sp);
-                o.volume.sculpt = Some(sp);
-                o.shape_dirty = true;
-            }
             self.mcp_send(NetCommand::Build(BuildCmd::SetExtraParam {
                 handle,
                 local_id,
@@ -1657,13 +1853,35 @@ impl App {
                 in_use: true,
                 data: pack_sculpt(&sp),
             }))?;
+            if let Some(o) = self.world.objects.get_mut(idx) {
+                o.extra.sculpt = Some(sp);
+                o.volume.sculpt = Some(sp);
+                o.shape_dirty = true;
+            }
         }
 
         if let Some(flex) = flexible {
+            use crate::build::edits::{CLICK_ACTION_SIT, CLICK_ACTION_TOUCH, FLAGS_PHANTOM, FLAGS_TEMPORARY_ON_REZ, FLAGS_USE_PHYSICS};
             let enabled = flex.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let root_idx = crate::build::root_of(&self.world, idx);
             if !enabled {
-                if let Some(o) = self.world.objects.get_mut(idx) {
-                    o.extra.flexible = None;
+                if let Some(root_info) = self
+                    .world
+                    .objects
+                    .get(root_idx)
+                    .map(|r| (r.key.region, r.key.local_id, r.update_flags & !FLAGS_PHANTOM))
+                {
+                    let (r_handle, r_local_id, f) = root_info;
+                    self.mcp_send(NetCommand::Build(BuildCmd::SetFlags {
+                        handle: r_handle,
+                        local_id: r_local_id,
+                        physics: (f & FLAGS_USE_PHYSICS) != 0,
+                        temporary: (f & FLAGS_TEMPORARY_ON_REZ) != 0,
+                        phantom: false,
+                    }))?;
+                    if let Some(root) = self.world.objects.get_mut(root_idx) {
+                        root.update_flags = f;
+                    }
                 }
                 self.mcp_send(NetCommand::Build(BuildCmd::SetExtraParam {
                     handle,
@@ -1672,35 +1890,103 @@ impl App {
                     in_use: false,
                     data: Vec::new(),
                 }))?;
+                if let Some(o) = self.world.objects.get_mut(idx) {
+                    o.extra.flexible = None;
+                }
+                let next_vol = self
+                    .world
+                    .objects
+                    .get(idx)
+                    .filter(|o| o.volume.path.curve_type == LL_PCODE_PATH_FLEXIBLE)
+                    .map(|o| {
+                        let mut v = o.volume;
+                        v.path.curve_type = LL_PCODE_PATH_LINE;
+                        v.constrain();
+                        v.sculpt = o.volume.sculpt;
+                        v
+                    });
+                if let Some(v) = next_vol {
+                    self.mcp_send(NetCommand::Build(BuildCmd::SetShape {
+                        handle,
+                        local_ids: vec![local_id],
+                        shape: v.to_raw(),
+                    }))?;
+                    if let Some(o) = self.world.objects.get_mut(idx) {
+                        o.volume = v;
+                        o.shape_dirty = true;
+                    }
+                }
             } else {
+                let (can_flex, was_sit) = self
+                    .world
+                    .objects
+                    .get(idx)
+                    .map(|o| {
+                        (
+                            !o.volume.is_mesh() && matches!(o.volume.path.curve_type, LL_PCODE_PATH_LINE | LL_PCODE_PATH_FLEXIBLE),
+                            o.click_action == CLICK_ACTION_SIT,
+                        )
+                    })
+                    .unwrap_or((false, false));
+                if !can_flex {
+                    return Err(McpError::InvalidParams(
+                        "only line-path prims (not meshes or curved paths) can be made flexible".into(),
+                    ));
+                }
                 let cur = self.world.objects.get(idx).and_then(|o| o.extra.flexible);
+                let opt_finite = |obj: &Value, key: &str, default: f32| -> Result<f32, McpError> {
+                    match obj.get(key).filter(|v| !v.is_null()) {
+                        None => Ok(default),
+                        Some(v) => {
+                            let f = v
+                                .as_f64()
+                                .map(|n| n as f32)
+                                .filter(|f| f.is_finite())
+                                .ok_or_else(|| McpError::InvalidParams(format!("'{key}' must be a finite number")))?;
+                            Ok(f)
+                        }
+                    }
+                };
                 let fp = FlexibleParams {
                     softness: flex
                         .get("softness")
                         .and_then(Value::as_u64)
-                        .unwrap_or(cur.map_or(2, |c| c.softness as u64)) as u8,
-                    tension: flex
-                        .get("tension")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(cur.map_or(1.0, |c| c.tension as f64)) as f32,
-                    air_friction: flex
-                        .get("air_friction")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(cur.map_or(2.0, |c| c.air_friction as f64)) as f32,
-                    gravity: flex
-                        .get("gravity")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(cur.map_or(0.3, |c| c.gravity as f64)) as f32,
-                    wind_sensitivity: flex
-                        .get("wind_sensitivity")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(cur.map_or(0.0, |c| c.wind_sensitivity as f64)) as f32,
+                        .unwrap_or(cur.map_or(2, |c| c.softness as u64))
+                        .min(u8::MAX as u64) as u8,
+                    tension: opt_finite(&flex, "tension", cur.map_or(1.0, |c| c.tension))?,
+                    air_friction: opt_finite(&flex, "air_friction", cur.map_or(2.0, |c| c.air_friction))?,
+                    gravity: opt_finite(&flex, "gravity", cur.map_or(0.3, |c| c.gravity))?,
+                    wind_sensitivity: opt_finite(&flex, "wind_sensitivity", cur.map_or(0.0, |c| c.wind_sensitivity))?,
                     user_force: json_f32_3(flex.get("user_force"), "user_force")?
                         .map(Vec3::from_array)
                         .unwrap_or(cur.map_or(Vec3::ZERO, |c| c.user_force)),
                 };
-                if let Some(o) = self.world.objects.get_mut(idx) {
-                    o.extra.flexible = Some(fp);
+                if was_sit {
+                    self.mcp_send(NetCommand::Build(BuildCmd::SetClickAction {
+                        handle,
+                        local_ids: vec![local_id],
+                        action: CLICK_ACTION_TOUCH,
+                    }))?;
+                    if let Some(o) = self.world.objects.get_mut(idx) {
+                        o.set_click_action(CLICK_ACTION_TOUCH);
+                    }
+                }
+                if let Some((r_handle, r_local_id, f)) = self
+                    .world
+                    .objects
+                    .get(root_idx)
+                    .map(|r| (r.key.region, r.key.local_id, (r.update_flags & !FLAGS_USE_PHYSICS) | FLAGS_PHANTOM))
+                {
+                    self.mcp_send(NetCommand::Build(BuildCmd::SetFlags {
+                        handle: r_handle,
+                        local_id: r_local_id,
+                        physics: false,
+                        temporary: (f & FLAGS_TEMPORARY_ON_REZ) != 0,
+                        phantom: true,
+                    }))?;
+                    if let Some(root) = self.world.objects.get_mut(root_idx) {
+                        root.update_flags = f;
+                    }
                 }
                 self.mcp_send(NetCommand::Build(BuildCmd::SetExtraParam {
                     handle,
@@ -1709,15 +1995,33 @@ impl App {
                     in_use: true,
                     data: pack_flexible(&fp),
                 }))?;
+                if let Some(o) = self.world.objects.get_mut(idx) {
+                    o.extra.flexible = Some(fp);
+                }
+                let next_vol = self.world.objects.get(idx).map(|o| {
+                    let mut v = o.volume;
+                    v.path.curve_type = LL_PCODE_PATH_FLEXIBLE;
+                    v.constrain();
+                    v.sculpt = o.volume.sculpt;
+                    v
+                });
+                if let Some(v) = next_vol {
+                    self.mcp_send(NetCommand::Build(BuildCmd::SetShape {
+                        handle,
+                        local_ids: vec![local_id],
+                        shape: v.to_raw(),
+                    }))?;
+                    if let Some(o) = self.world.objects.get_mut(idx) {
+                        o.volume = v;
+                        o.shape_dirty = true;
+                    }
+                }
             }
         }
 
         if let Some(lt) = light {
             let enabled = lt.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             if !enabled {
-                if let Some(o) = self.world.objects.get_mut(idx) {
-                    o.extra.light = None;
-                }
                 self.mcp_send(NetCommand::Build(BuildCmd::SetExtraParam {
                     handle,
                     local_id,
@@ -1725,26 +2029,30 @@ impl App {
                     in_use: false,
                     data: Vec::new(),
                 }))?;
+                if let Some(o) = self.world.objects.get_mut(idx) {
+                    o.extra.light = None;
+                }
             } else {
                 let cur = self.world.objects.get(idx).and_then(|o| o.extra.light);
+                let opt_finite = |obj: &Value, key: &str, default: f32| -> Result<f32, McpError> {
+                    match obj.get(key).filter(|v| !v.is_null()) {
+                        None => Ok(default),
+                        Some(v) => {
+                            let f = v
+                                .as_f64()
+                                .map(|n| n as f32)
+                                .filter(|f| f.is_finite())
+                                .ok_or_else(|| McpError::InvalidParams(format!("'{key}' must be a finite number")))?;
+                            Ok(f)
+                        }
+                    }
+                };
                 let lp = LightParams {
                     color: json_f32_4(lt.get("color"), "color")?.unwrap_or(cur.map_or([1.0, 1.0, 1.0, 1.0], |c| c.color)),
-                    radius: lt
-                        .get("radius")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(cur.map_or(10.0, |c| c.radius as f64)) as f32,
-                    cutoff: lt
-                        .get("cutoff")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(cur.map_or(0.0, |c| c.cutoff as f64)) as f32,
-                    falloff: lt
-                        .get("falloff")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(cur.map_or(0.75, |c| c.falloff as f64)) as f32,
+                    radius: opt_finite(&lt, "radius", cur.map_or(10.0, |c| c.radius))?,
+                    cutoff: opt_finite(&lt, "cutoff", cur.map_or(0.0, |c| c.cutoff))?,
+                    falloff: opt_finite(&lt, "falloff", cur.map_or(0.75, |c| c.falloff))?,
                 };
-                if let Some(o) = self.world.objects.get_mut(idx) {
-                    o.extra.light = Some(lp);
-                }
                 self.mcp_send(NetCommand::Build(BuildCmd::SetExtraParam {
                     handle,
                     local_id,
@@ -1752,6 +2060,9 @@ impl App {
                     in_use: true,
                     data: pack_light(&lp),
                 }))?;
+                if let Some(o) = self.world.objects.get_mut(idx) {
+                    o.extra.light = Some(lp);
+                }
             }
         }
 

@@ -169,7 +169,7 @@ pub(super) struct PendingContents {
     local_id: u32,
     started: Instant,
     stage: Stage,
-    reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
+    pub(super) reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
 }
 
 impl McpBridge {
@@ -391,6 +391,9 @@ impl App {
                         self.mcp_bridge.mcp_owned_notecard_requests.remove(request_id);
                         self.mcp_bridge.early_notecard_saves.remove(request_id);
                     }
+                    Stage::RemoveThenAdd { inventory_item, .. } => {
+                        self.mcp_bridge.reserved_inventory_items.remove(inventory_item);
+                    }
                     _ => {}
                 }
                 let what = match &p.stage {
@@ -564,7 +567,7 @@ impl App {
                 };
                 let (name, bytes, replace) = (name.clone(), *bytes, *replace);
                 let note = json!({ "name": name, "bytes": bytes, "inventory_copy": made.to_string() });
-                self.add_item(p, made, false, replace, items, note, now)
+                self.add_item(p, made, false, replace, false, items, note, now)
             }
             Stage::RemoveThenAdd {
                 old,
@@ -578,7 +581,9 @@ impl App {
                 {
                     let (inv_item, running, note) = (*inventory_item, *running, note.clone());
                     let items = items.to_vec();
-                    return self.add_item(p, inv_item, running, false, items, note, now);
+                    let res = self.add_item(p, inv_item, running, false, true, items, note, now);
+                    self.mcp_bridge.reserved_inventory_items.remove(&inv_item);
+                    return res;
                 }
                 if now.duration_since(*last_list) >= RELIST_EVERY {
                     *last_list = now;
@@ -767,6 +772,11 @@ impl App {
                     Ok(it) => it.clone(),
                     Err(e) => return Some(Err(e)),
                 };
+                if !self.build.contents_removable(&self.world, idx) {
+                    return Some(Err(McpError::PermissionDenied(
+                        "cannot remove items from this object's contents".into(),
+                    )));
+                }
                 self.build.remove_item(&self.world, idx, it.item_id);
                 self.flush_build();
                 self.relist(p.object_uuid);
@@ -781,12 +791,62 @@ impl App {
                 inventory_item,
                 running,
                 replace,
-            } => self.add_item(p, inventory_item, running, replace, items, json!({}), now),
+            } => self.add_item(p, inventory_item, running, replace, false, items, json!({}), now),
             ContentsOp::Notecard { name, body, replace } => {
-                if !replace && items.iter().any(|it| it.name == name) {
-                    return Some(Err(McpError::InvalidParams(format!(
-                        "'{name}' is already in this object: pass replace: true to replace it"
+                if self.world.rlva.has("viewnote") {
+                    return Some(Err(McpError::PermissionDenied("RLVa @viewnote prevents editing notecards".into())));
+                }
+                if self.world.rlva.has("showinv") {
+                    return Some(Err(McpError::PermissionDenied(
+                        "RLVa @showinv prevents creating inventory notecards".into(),
+                    )));
+                }
+                let Some(idx) = self.world.objects.index_of_uuid(&p.object_uuid) else {
+                    return Some(Err(McpError::InvalidParams(format!("object {} is gone", p.local_id))));
+                };
+                if let Err(e) = self.check_object_modify_permission(idx) {
+                    return Some(Err(e));
+                }
+                if self.world.rlva_contents_locked(idx) || self.world.rlva_locked_attachment(idx) {
+                    return Some(Err(McpError::PermissionDenied(
+                        "RLVa prevents modifying this object's contents".into(),
+                    )));
+                }
+                let probe_notecard = aurora_net::inventory::InvItem {
+                    name: name.clone(),
+                    asset_type: 7,
+                    inv_type: 7,
+                    creator: self.world.agent_id,
+                    owner: self.world.agent_id,
+                    base_mask: 0x7FFF_FFFF,
+                    owner_mask: 0x7FFF_FFFF,
+                    next_owner_mask: 0x7FFF_FFFF,
+                    ..Default::default()
+                };
+                if let Err(reason) = crate::build::contents_drop::accepts(&self.world, idx, &probe_notecard) {
+                    return Some(Err(McpError::PermissionDenied(format!(
+                        "Target object does not accept dropped notecards ({reason})"
                     ))));
+                }
+                let matches: Vec<&TaskItem> = items.iter().filter(|it| !it.is_folder && it.name == name).collect();
+                if matches.len() > 1 {
+                    return Some(Err(McpError::InvalidParams(format!(
+                        "{} items named '{}' exist in this object: remove duplicates by item_id before replacing",
+                        matches.len(),
+                        name
+                    ))));
+                }
+                if !matches.is_empty() {
+                    if !replace {
+                        return Some(Err(McpError::InvalidParams(format!(
+                            "'{name}' is already in this object: pass replace: true to replace it"
+                        ))));
+                    }
+                    if !self.build.contents_removable(&self.world, idx) {
+                        return Some(Err(McpError::PermissionDenied(
+                            "cannot remove existing item from this object's contents".into(),
+                        )));
+                    }
                 }
                 let encoded = match aurora_net::inventory::notecard::Notecard::default().encode(&body) {
                     Ok(e) => e,
@@ -801,13 +861,16 @@ impl App {
                     .map_or(self.world.inventory.root, |f| f.info.id);
                 let request_id = Uuid::new_v4();
                 self.mcp_bridge.mcp_owned_notecard_requests.insert(request_id);
-                self.send(NetCommand::CreateNotecardItem {
+                if let Err(e) = self.mcp_send(NetCommand::CreateNotecardItem {
                     request: request_id,
                     parent,
                     name: name.clone(),
                     data: encoded.clone(),
                     permissions: None,
-                });
+                }) {
+                    self.mcp_bridge.mcp_owned_notecard_requests.remove(&request_id);
+                    return Some(Err(e));
+                }
                 let (created_item, create_error) = match self.mcp_bridge.early_notecard_saves.remove(&request_id) {
                     Some(Ok(id)) => (Some(id), None),
                     Some(Err(err)) => (None, Some(err)),
@@ -836,10 +899,16 @@ impl App {
         inventory_item: Uuid,
         running: bool,
         replace: bool,
+        from_reserved: bool,
         items: Vec<TaskItem>,
         note: Value,
         now: Instant,
     ) -> Option<Result<ViewerResponse, McpError>> {
+        if !from_reserved && self.mcp_bridge.is_inventory_item_reserved(&inventory_item) {
+            return Some(Err(McpError::InvalidParams(format!(
+                "inventory item {inventory_item} is reserved by an in-flight replacement; retry shortly"
+            ))));
+        }
         let Some(item) = self.world.inventory.items.get(&inventory_item).cloned() else {
             return Some(Err(McpError::InvalidParams(format!(
                 "no item {inventory_item} in your inventory (inventory_search finds it)"
@@ -886,6 +955,15 @@ impl App {
                     item.name
                 ))));
             }
+            if !self.build.contents_removable(&self.world, idx) {
+                return Some(Err(McpError::PermissionDenied(
+                    "cannot remove existing item from this object's contents".into(),
+                )));
+            }
+            // Reserve the incoming agent-inventory item BEFORE removing `old` so
+            // concurrent MCP/UI operations cannot consume a no-copy item during
+            // the async remove-then-add wait.
+            self.mcp_bridge.reserved_inventory_items.insert(inventory_item);
             let old = old.item_id;
             self.build.remove_item(&self.world, idx, old);
             self.flush_build();

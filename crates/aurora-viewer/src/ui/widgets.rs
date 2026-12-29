@@ -99,9 +99,9 @@ pub use copy_on_click::{copied_feedback, copy_on_click, show_copied};
 pub(crate) use drag_autoscroll::{drag_autoscroll, text_drag_autoscroll, text_edit, text_edit_output};
 pub(crate) use modal_keys::{default_button, enter_pressed};
 pub use pills::{
-    chip_row, clearable_search_box, clearable_search_box_with_id, dot_pill, dot_pill_width, filter_field, filter_pill, filter_pill_at,
-    filter_pill_width, pill_tab, pill_tab_wide, reveal_search_selection, search_box, search_cleared, search_list_item,
-    search_scroll_to_column, search_scroll_to_row, search_text_edit, search_text_edit_with_margin, select_on_focus,
+    chip_row, clearable_search_box, clearable_search_box_with_id, clearable_search_box_with_toggle, dot_pill, dot_pill_width, filter_field,
+    filter_pill, filter_pill_at, filter_pill_width, pill_tab, pill_tab_wide, reveal_search_selection, search_box, search_cleared,
+    search_list_item, search_scroll_to_column, search_scroll_to_row, search_text_edit, search_text_edit_with_margin, select_on_focus,
 };
 pub use text_field::text_field;
 pub use tracks::{
@@ -5537,6 +5537,12 @@ pub fn action_button_keyed(
 /// `action_button` of a fixed `size` whose right `trailing` points hold a
 /// control of the caller's (an eye): its content is centred in the rest,
 /// and a label too long for it ends with "…", the whole label on hover.
+/// Natural horizontal width of an auto-sized [`action_button`] (`size.x == 0.0`).
+pub(crate) fn action_button_width(ui: &egui::Ui, icon: &str, label: &str) -> f32 {
+    let (lead, text_w, caps_w) = keyed_parts(ui, icon, label, None);
+    lead + text_w + caps_w + KEYED_PAD
+}
+
 pub fn action_button_trailing(
     ui: &mut egui::Ui,
     p: &Palette,

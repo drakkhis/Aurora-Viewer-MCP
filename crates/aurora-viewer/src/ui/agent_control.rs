@@ -24,7 +24,7 @@ use aurora_mcp::{
 use egui::{Align2, RichText, Vec2};
 
 const WIDTH: f32 = 380.0;
-const BUTTON: Vec2 = Vec2::new(104.0, 28.0);
+const BUTTON: Vec2 = Vec2::new(0.0, 28.0);
 const SEND_BUTTON: Vec2 = Vec2::new(82.0, 26.0);
 const CLEAR_BUTTON: Vec2 = Vec2::new(70.0, 22.0);
 const PILL_BUTTON: Vec2 = Vec2::new(86.0, 24.0);
@@ -112,6 +112,7 @@ fn localized_approval_summary(reason: &ApprovalReason) -> String {
         ApprovalReason::ViewerLogin => aurora_i18n::tr!("agent-control-reason-viewer-login").into(),
         ApprovalReason::ViewerShutdown => aurora_i18n::tr!("agent-control-reason-viewer-shutdown").into(),
         ApprovalReason::ObjectDelete => aurora_i18n::tr!("agent-control-reason-object-delete").into(),
+        ApprovalReason::SocialOfferAccept => aurora_i18n::tr!("agent-control-reason-social-offer-accept").into(),
     }
 }
 
@@ -334,9 +335,11 @@ fn draw_lease_and_approval_section(
         }
         widgets::divider(ui, p);
     } else if let Some(active) = &view.active {
+        let take_back_label = aurora_i18n::tr!("agent-control-take-back");
+        let take_back_w = widgets::action_button_width(ui, "hand-stop", take_back_label);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(WIDTH - BUTTON.x - 12.0);
+                ui.set_width((WIDTH - take_back_w - 12.0).max(160.0));
                 bounded_heading(
                     ctx,
                     ui,
@@ -354,16 +357,9 @@ fn draw_lease_and_approval_section(
                         .color(p.muted),
                 );
             });
-            if action_button(
-                ui,
-                p,
-                "hand-stop",
-                aurora_i18n::tr!("agent-control-take-back"),
-                ActionKind::Danger,
-                BUTTON,
-            )
-            .on_hover_text(aurora_i18n::tr!("agent-control-take-back-hint"))
-            .clicked()
+            if action_button(ui, p, "hand-stop", take_back_label, ActionKind::Danger, BUTTON)
+                .on_hover_text(aurora_i18n::tr!("agent-control-take-back-hint"))
+                .clicked()
             {
                 *out = Some(AgentControlAction::TakeBack);
             }

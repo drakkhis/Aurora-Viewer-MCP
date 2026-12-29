@@ -3844,6 +3844,7 @@ pub(crate) mod tests {
             two_sided: false,
             repeats: 1.0,
             glow: false,
+            shines: false,
             pass: super::Pass::Opaque,
             glow_pool: false,
             rez_glow: false,

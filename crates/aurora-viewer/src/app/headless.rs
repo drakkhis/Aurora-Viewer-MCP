@@ -65,8 +65,12 @@ impl App {
 
     /// Steps world perception, locomotion, network controls, and timers without rendering.
     pub(super) fn step_headless_world(&mut self, dt: f32, still: bool, frozen: bool, world_now: impl Fn() -> Instant) -> bool {
+        self.worn_complete_frame();
+        self.interest_list_frame();
         if self.in_world() {
             self.step_draw_distance();
+            let wanted = self.settings.draw_stepping.map_or(self.settings.draw_distance, |s| s.user);
+            self.world.set_reach_for_draw_distance(wanted);
             // Rebuild current-tick movement input before autopilot so synthetic
             // movement written on the previous tick is not mistaken for user cancellation.
             self.input = crate::agent::MoveInput::default();
@@ -134,8 +138,9 @@ impl App {
             );
             self.camera.update(&mut self.world, &self.settings.camera, &frame);
             if !frozen {
+                let now = world_now();
                 self.world.agent.body_turn = self.world.update_bodies(
-                    world_now(),
+                    now,
                     dt,
                     self.camera.forward(),
                     ml,
@@ -144,6 +149,17 @@ impl App {
                     self.settings.avatar_rotate_threshold_slow,
                     self.settings.avatar_rotate_threshold_fast,
                 );
+                let completed = self.scene.update_poses(&mut self.world, self.camera.position, now);
+                for anim in completed {
+                    self.ao_runtime.finished(anim);
+                    self.preview_animation_finished(anim);
+                    let flags = self.world.agent.animation_stop_flags(anim, self.input.up, now);
+                    if flags != 0 {
+                        self.send(NetCommand::OneShotControl(flags));
+                    }
+                    self.send(NetCommand::AgentAnimation { anim, start: false });
+                    log::info!("own animation timed stop: {anim}, finish_anim={}", flags != 0);
+                }
             }
             self.revoke_on_sit();
             self.trace_own_motion();
@@ -295,7 +311,7 @@ mod tests {
         let camera = Camera::default();
         let start = world.agent.position;
         let target = start + Vec3::new(10.0, 0.0, 0.0);
-        let mut pilot = AutoPilot::start(start, target, false, Instant::now());
+        let mut pilot = AutoPilot::start(start, target, false, false, Instant::now());
         let step = pilot.step(start, world.agent.yaw, 1.0 / 30.0);
 
         let mut controls = world.agent.controls(&MoveInput::default(), &camera, 128.0);

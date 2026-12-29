@@ -518,22 +518,15 @@ fn drop_backend(backend: Backend) {
     });
 }
 
-impl Drop for Host {
-    /// The render thread finishes the frame in its hands, then leaves and
-    /// gives the backend back: the surface and the swapchain are destroyed
-    /// by the thread that created them, as without a render thread.
-    fn drop(&mut self) {
-        if let Host::Inline(backend, _) = self {
-            // SAFETY: taken once, here, and never used again: the host is
-            // being dropped, and its keep-alive drops after this.
-            let backend = unsafe { std::mem::ManuallyDrop::take(backend) };
-            drop_backend(*backend);
-            return;
-        }
+impl Host {
+    /// Closes the render thread within `wait`, detaching it if the driver does
+    /// not yield in time so caller-enforced exit deadlines (such as Windows'
+    /// `CTRL_CLOSE_EVENT`) are respected. Safe to call before `Drop`.
+    pub(crate) fn close_within(&mut self, wait: Duration) {
         if let Host::Thread { owner, thread, leave } = self {
             owner.close();
             if let Some(t) = thread.take() {
-                let deadline = Instant::now() + LEAVE_WAIT;
+                let deadline = Instant::now() + wait;
                 while !t.is_finished() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -541,7 +534,7 @@ impl Drop for Host {
                 if !t.is_finished() && leave.host_leaves() {
                     // the window stays with it (its keep-alive); the thread
                     // drops the backend itself if the driver lets it go
-                    log::error!("render thread still in the GPU after {LEAVE_WAIT:?}: left behind");
+                    log::error!("render thread still in the GPU after {wait:?}: left behind");
                     // its DLSS may still submit once the call returns:
                     // Streamline, started on a device that works, is not ended
                     // under it by the next device, which opens without
@@ -563,6 +556,22 @@ impl Drop for Host {
                 }
             }
         }
+    }
+}
+
+impl Drop for Host {
+    /// The render thread finishes the frame in its hands, then leaves and
+    /// gives the backend back: the surface and the swapchain are destroyed
+    /// by the thread that created them, as without a render thread.
+    fn drop(&mut self) {
+        if let Host::Inline(backend, _) = self {
+            // SAFETY: taken once, here, and never used again: the host is
+            // being dropped, and its keep-alive drops after this.
+            let backend = unsafe { std::mem::ManuallyDrop::take(backend) };
+            drop_backend(*backend);
+            return;
+        }
+        self.close_within(LEAVE_WAIT);
     }
 }
 

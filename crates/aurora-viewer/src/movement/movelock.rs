@@ -510,7 +510,7 @@ mod tests {
     fn movelock_sit_allows_autopilot_through_its_own_stand_up_but_preserves_manual_seats() {
         let (mut c, f, now) = anchored();
         assert!(!c.blocks_walk(false, f.ground_sit));
-        let mut walk = crate::autopilot::AutoPilot::start(glam::Vec3::ZERO, glam::Vec3::X * 8.0, false, now);
+        let mut walk = crate::autopilot::AutoPilot::start(glam::Vec3::ZERO, glam::Vec3::X * 8.0, false, false, now);
         assert!(walk.step(glam::Vec3::ZERO, 0.0, 0.016).flags & control::AT_POS != 0);
         assert_eq!(c.release(false, now), Some(control::STAND_UP));
         assert!(!c.blocks_walk(false, true), "the pending sit echo must not cancel the walk");
