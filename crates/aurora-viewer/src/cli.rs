@@ -262,10 +262,7 @@ fn parse(args: impl Iterator<Item = String>) -> Cli {
 }
 
 fn parse_mcp_port(value: Option<&str>) -> Result<u16, McpPortError> {
-    let raw = value
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with('-'))
-        .ok_or(McpPortError::Missing)?;
+    let raw = value.map(str::trim).filter(|s| !s.is_empty()).ok_or(McpPortError::Missing)?;
     let port = raw.parse::<u16>().map_err(|_| McpPortError::Invalid(raw.to_owned()))?;
     if port == 0 {
         return Err(McpPortError::Invalid("0".to_owned()));
@@ -620,5 +617,11 @@ mod tests {
 
         let zero = args(&["--mcp-port=0"]);
         assert_eq!(zero.error, Some(McpPortError::Invalid("0".into())));
+
+        let neg = args(&["--mcp-port=-5"]);
+        assert_eq!(neg.error, Some(McpPortError::Invalid("-5".into())));
+
+        let eq_empty = args(&["--mcp-port="]);
+        assert_eq!(eq_empty.error, Some(McpPortError::Missing));
     }
 }

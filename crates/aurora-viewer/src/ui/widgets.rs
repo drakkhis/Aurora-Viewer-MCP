@@ -5537,6 +5537,12 @@ pub fn action_button_keyed(
 /// `action_button` of a fixed `size` whose right `trailing` points hold a
 /// control of the caller's (an eye): its content is centred in the rest,
 /// and a label too long for it ends with "…", the whole label on hover.
+/// Natural horizontal width of an auto-sized [`action_button`] (`size.x == 0.0`).
+pub(crate) fn action_button_width(ui: &egui::Ui, icon: &str, label: &str) -> f32 {
+    let (lead, text_w, caps_w) = keyed_parts(ui, icon, label, None);
+    lead + text_w + caps_w + KEYED_PAD
+}
+
 pub fn action_button_trailing(
     ui: &mut egui::Ui,
     p: &Palette,

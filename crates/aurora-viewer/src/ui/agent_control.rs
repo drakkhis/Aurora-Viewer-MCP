@@ -15,7 +15,7 @@ use aurora_mcp::{ApprovalReason, ControlView, HumanMode, PendingApprovalView};
 use egui::{RichText, Vec2};
 
 const WIDTH: f32 = 380.0;
-const BUTTON: Vec2 = Vec2::new(104.0, 28.0);
+const BUTTON: Vec2 = Vec2::new(0.0, 28.0);
 const MAX_TEXT_HEIGHT: f32 = 96.0;
 const MAX_HEADING_HEIGHT: f32 = 52.0;
 
@@ -173,9 +173,11 @@ pub fn show(
                     }
                     widgets::divider(ui, p);
                 } else if let Some(active) = &view.active {
+                    let take_back_label = aurora_i18n::tr!("agent-control-take-back");
+                    let take_back_w = widgets::action_button_width(ui, "hand-stop", take_back_label);
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.set_width(WIDTH - BUTTON.x - 12.0);
+                            ui.set_width((WIDTH - take_back_w - 12.0).max(160.0));
                             bounded_heading(
                                 ctx,
                                 ui,
@@ -193,16 +195,9 @@ pub fn show(
                                     .color(p.muted),
                             );
                         });
-                        if action_button(
-                            ui,
-                            p,
-                            "hand-stop",
-                            aurora_i18n::tr!("agent-control-take-back"),
-                            ActionKind::Danger,
-                            BUTTON,
-                        )
-                        .on_hover_text(aurora_i18n::tr!("agent-control-take-back-hint"))
-                        .clicked()
+                        if action_button(ui, p, "hand-stop", take_back_label, ActionKind::Danger, BUTTON)
+                            .on_hover_text(aurora_i18n::tr!("agent-control-take-back-hint"))
+                            .clicked()
                         {
                             out = Some(AgentControlAction::TakeBack);
                         }

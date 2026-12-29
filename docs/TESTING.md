@@ -17356,6 +17356,9 @@ What the inventory must show with these scenarios:
 | `AURORA_MCP_HUMAN_MODE=ask`, `auto` or `hold` | Initial MCP agent-control gate mode (`auto` when unset; `ask` prompts per turn; `hold` blocks all agents) |
 | `AURORA_MCP_AUTO_LEASE=1` | Automatically grants an active MCP control lease for mutating tool calls when unset/0 requires an explicit `control_acquire` |
 | `AURORA_MCP_AUDIT_ALL=1` | Records read-only MCP tool calls in the session audit log in addition to mutating calls (off by default) |
+| `AURORA_MCP_SUPERVISED_PAY_THRESHOLD=<n>` | Minimum L$ amount that requires interactive human approval under `AURORA_MCP_POLICY=supervised` (default `10`) |
+| `AURORA_MCP_SUPERVISED_UPLOAD_THRESHOLD=<n>` | Minimum L$ upload cost threshold for interactive human approval under `AURORA_MCP_POLICY=supervised` (default `10`) |
+| `AURORA_MCP_ALLOW_CREDENTIALS=1` | Allows passing raw `password`/`mfa_token` arguments to `viewer_login` over MCP for local test harnesses (disabled by default; stored credentials are used otherwise) |
 
 ### Details
 
@@ -17368,7 +17371,14 @@ What the inventory must show with these scenarios:
   `AURORA_MCP_AUTO_LEASE=1` lets mutating tools acquire an ephemeral lease
   without a prior `control_acquire` call while still respecting `ask`/`hold`
   modes. `AURORA_MCP_AUDIT_ALL=1` extends the JSONL audit log beyond
-  mutating tools to cover read-only MCP calls as well. See
+  mutating tools to cover read-only MCP calls as well.
+  `AURORA_MCP_SUPERVISED_PAY_THRESHOLD` and
+  `AURORA_MCP_SUPERVISED_UPLOAD_THRESHOLD` (`crates/aurora-mcp/src/policy.rs`,
+  both defaulting to `10` L$) control when `supervised` policy mode prompts
+  for human approval on payments or uploads. `AURORA_MCP_ALLOW_CREDENTIALS=1`
+  (`crates/aurora-viewer/src/mcp_bridge.rs`, off by default) opts local test
+  harnesses into passing raw `password`/`mfa_token` values to `viewer_login`
+  instead of relying on stored account credentials. See
   [MCP.md](MCP.md) for the remaining `AURORA_MCP_*` policy and port
   variables.
 - **`AURORA_LOW_POWER_MODE=1|0`**,
