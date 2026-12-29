@@ -118,6 +118,11 @@ impl App {
 
     /// give_inventory: the inventory window's Share of one item to an avatar.
     pub(super) fn mcp_give_inventory(&mut self, item_id: Uuid, to: Uuid) -> Result<ViewerResponse, McpError> {
+        if self.mcp_bridge.is_inventory_item_reserved(&item_id) {
+            return Err(McpError::InvalidParams(format!(
+                "inventory item {item_id} is reserved by an in-flight replacement; retry shortly"
+            )));
+        }
         if to.is_nil() || to == self.world.agent_id {
             return Err(McpError::InvalidParams("to_avatar_key must be another avatar".into()));
         }

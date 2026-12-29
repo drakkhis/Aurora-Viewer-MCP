@@ -3769,6 +3769,7 @@ impl McpRouter {
                 "ask_deny_on_timeout": self.policy.ask_deny_on_timeout,
                 "destructive_hints": self.policy.destructive_hints,
                 "policy_file": self.policy.policy_path.as_ref().map(|p| p.display().to_string()),
+                "policy_error": self.policy.load_error,
             },
             "human_mode": lease_view.mode,
             "active_lease_owner": lease_view.active.as_ref().map(|l| l.owner.clone()),

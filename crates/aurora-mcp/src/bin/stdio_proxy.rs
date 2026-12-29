@@ -18,6 +18,8 @@ const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(600);
 const OTHER_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKER_THREADS: usize = 8;
 const WORK_QUEUE_CAP: usize = 256;
+const WAIT_WORKER_THREADS: usize = 8;
+const WAIT_QUEUE_CAP: usize = 64;
 /// Evict pooled keep-alive sockets comfortably below `server.rs`'s 60 s
 /// `HTTP_KEEP_ALIVE_IDLE_TIMEOUT` so idle pauses do not hit stale sockets.
 const KEEP_ALIVE_MAX_IDLE: Duration = Duration::from_secs(45);
@@ -71,43 +73,65 @@ fn write_line(stdout: &Mutex<std::io::Stdout>, line: &str) {
     let _ = out.flush();
 }
 
-fn main() {
-    let port = std::env::var("AURORA_MCP_PORT")
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .unwrap_or(DEFAULT_MCP_PORT);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-
-    let stdin = std::io::stdin();
-    let stdout = Arc::new(Mutex::new(std::io::stdout()));
-    let session_id = Arc::new(uuid::Uuid::new_v4().to_string());
-    let tokens = Arc::new(TokenCache::new(port));
-    let stop_push = Arc::new(AtomicBool::new(false));
-    let push_enabled = std::env::var("AURORA_MCP_STDIO_PUSH")
-        .ok()
-        .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"));
-    let push_handle = if push_enabled {
-        let push_stdout = Arc::clone(&stdout);
-        let push_session = Arc::clone(&session_id);
-        let push_tokens = Arc::clone(&tokens);
-        let push_stop = Arc::clone(&stop_push);
-        std::thread::Builder::new()
-            .name("aurora-stdio-sse".into())
-            .spawn(move || run_sse_listener(addr, push_stdout, push_session, push_tokens, push_stop))
-            .ok()
-    } else {
-        None
+/// Long-blocking wait calls run on a dedicated pool so concurrent waits
+/// cannot starve fast control calls such as `avatar_stop` or `control_release`.
+fn is_blocking_wait_request(parsed: &Value) -> bool {
+    if parsed.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return false;
+    }
+    let Some(params) = parsed.get("params") else {
+        return false;
     };
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return false;
+    };
+    match name {
+        "wait_for_event" | "human_ask" | "lsl_listen_script_output" => true,
+        "avatar_walk_to" | "nav_move_and_teleport" => params
+            .get("arguments")
+            .and_then(|a| a.get("wait"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
 
-    let (work_tx, work_rx) = mpsc::sync_channel::<WorkItem>(WORK_QUEUE_CAP);
-    let shared_rx = Arc::new(Mutex::new(work_rx));
-    let mut workers = Vec::with_capacity(WORKER_THREADS);
-    for idx in 0..WORKER_THREADS {
+/// Resets the SSE replay cursor whenever the viewer reports a new runtime
+/// `X-Aurora-Instance-Id` (viewer restart).
+fn reconcile_sse_instance_cursor(
+    last_instance_id: &mut Option<String>,
+    last_event_id: &mut Option<u64>,
+    response_instance_id: Option<String>,
+) {
+    if let Some(id) = response_instance_id
+        && last_instance_id.as_deref() != Some(id.as_str())
+    {
+        if last_instance_id.is_some() {
+            *last_event_id = None;
+        }
+        *last_instance_id = Some(id);
+    }
+}
+
+fn spawn_worker_pool(
+    prefix: &'static str,
+    threads: usize,
+    queue_cap: usize,
+    addr: SocketAddr,
+    port: u16,
+    stdout: Arc<Mutex<std::io::Stdout>>,
+    session_id: Arc<String>,
+    tokens: Arc<TokenCache>,
+) -> (mpsc::SyncSender<WorkItem>, Vec<std::thread::JoinHandle<()>>) {
+    let (tx, rx) = mpsc::sync_channel::<WorkItem>(queue_cap);
+    let shared_rx = Arc::new(Mutex::new(rx));
+    let mut workers = Vec::with_capacity(threads);
+    for idx in 0..threads {
         let rx = Arc::clone(&shared_rx);
         let stdout = Arc::clone(&stdout);
         let session_id = Arc::clone(&session_id);
         let tokens = Arc::clone(&tokens);
-        let handle = std::thread::Builder::new().name(format!("aurora-stdio-{idx}")).spawn(move || {
+        let handle = std::thread::Builder::new().name(format!("{prefix}-{idx}")).spawn(move || {
             let mut conn: Option<PooledConn> = None;
             loop {
                 let item = {
@@ -148,6 +172,57 @@ fn main() {
             workers.push(h);
         }
     }
+    (tx, workers)
+}
+
+fn main() {
+    let port = std::env::var("AURORA_MCP_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_MCP_PORT);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+    let stdin = std::io::stdin();
+    let stdout = Arc::new(Mutex::new(std::io::stdout()));
+    let session_id = Arc::new(uuid::Uuid::new_v4().to_string());
+    let tokens = Arc::new(TokenCache::new(port));
+    let stop_push = Arc::new(AtomicBool::new(false));
+    let push_enabled = std::env::var("AURORA_MCP_STDIO_PUSH")
+        .ok()
+        .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"));
+    let push_handle = if push_enabled {
+        let push_stdout = Arc::clone(&stdout);
+        let push_session = Arc::clone(&session_id);
+        let push_tokens = Arc::clone(&tokens);
+        let push_stop = Arc::clone(&stop_push);
+        std::thread::Builder::new()
+            .name("aurora-stdio-sse".into())
+            .spawn(move || run_sse_listener(addr, push_stdout, push_session, push_tokens, push_stop))
+            .ok()
+    } else {
+        None
+    };
+
+    let (work_tx, workers) = spawn_worker_pool(
+        "aurora-stdio",
+        WORKER_THREADS,
+        WORK_QUEUE_CAP,
+        addr,
+        port,
+        Arc::clone(&stdout),
+        Arc::clone(&session_id),
+        Arc::clone(&tokens),
+    );
+    let (wait_tx, wait_workers) = spawn_worker_pool(
+        "aurora-stdio-wait",
+        WAIT_WORKER_THREADS,
+        WAIT_QUEUE_CAP,
+        addr,
+        port,
+        Arc::clone(&stdout),
+        Arc::clone(&session_id),
+        Arc::clone(&tokens),
+    );
 
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
@@ -170,18 +245,39 @@ fn main() {
             }
         };
 
-        if work_tx
-            .send(WorkItem {
-                body: trimmed.to_owned(),
-                parsed,
-            })
-            .is_err()
-        {
+        let is_wait = is_blocking_wait_request(&parsed);
+        let item = WorkItem {
+            body: trimmed.to_owned(),
+            parsed,
+        };
+        if is_wait {
+            match wait_tx.try_send(item) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(item)) => {
+                    if let Some(req_id) = item.parsed.get("id").cloned() {
+                        let busy = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32029,
+                                "message": "too many concurrent blocking wait calls in flight"
+                            }
+                        });
+                        write_line(&stdout, &busy.to_string());
+                    }
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => break,
+            }
+        } else if work_tx.send(item).is_err() {
             break;
         }
     }
     drop(work_tx);
+    drop(wait_tx);
     for h in workers {
+        let _ = h.join();
+    }
+    for h in wait_workers {
         let _ = h.join();
     }
     stop_push.store(true, Ordering::Relaxed);
@@ -227,6 +323,7 @@ fn run_sse_listener(
     stop_push: Arc<AtomicBool>,
 ) {
     let mut last_event_id: Option<u64> = None;
+    let mut last_instance_id: Option<String> = None;
     while !stop_push.load(Ordering::Relaxed) {
         // proxy-guard: loopback-only MCP stdio proxy connecting to 127.0.0.1
         let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
@@ -238,8 +335,12 @@ fn run_sse_listener(
 
         let auth_line = tokens.get().map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
         let last_id_line = last_event_id.map(|id| format!("Last-Event-ID: {id}\r\n")).unwrap_or_default();
+        let instance_line = last_instance_id
+            .as_deref()
+            .map(|id| format!("X-Aurora-Instance-Id: {id}\r\n"))
+            .unwrap_or_default();
         let req = format!(
-            "GET /mcp HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n{auth_line}Mcp-Session-Id: {session_id}\r\n{last_id_line}\r\n"
+            "GET /mcp HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n{auth_line}Mcp-Session-Id: {session_id}\r\n{last_id_line}{instance_line}\r\n"
         );
 
         let mut reader = BufReader::new(stream);
@@ -250,6 +351,7 @@ fn run_sse_listener(
 
         // Read HTTP status + headers.
         let mut status_ok = false;
+        let mut response_instance_id: Option<String> = None;
         let mut line = String::new();
         let mut first_line = true;
         let mut header_failed = false;
@@ -270,6 +372,13 @@ fn run_sse_listener(
                     if first_line {
                         status_ok = trimmed.starts_with("HTTP/") && trimmed.contains(" 200 ");
                         first_line = false;
+                    } else if let Some((name, value)) = trimmed.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("x-aurora-instance-id")
+                    {
+                        let v = value.trim();
+                        if !v.is_empty() {
+                            response_instance_id = Some(v.to_owned());
+                        }
                     }
                     let done = trimmed.is_empty();
                     line.clear();
@@ -291,6 +400,7 @@ fn run_sse_listener(
             sleep_interruptible(&stop_push, Duration::from_secs(2));
             continue;
         }
+        reconcile_sse_instance_cursor(&mut last_instance_id, &mut last_event_id, response_instance_id);
 
         // Stream SSE events and forward JSON-RPC notifications/* to stdio.
         let mut event_id: Option<u64> = None;
@@ -1214,5 +1324,45 @@ mod tests {
         );
         assert!(conn.is_none());
         let _ = srv.join();
+    }
+
+    #[test]
+    fn blocking_wait_classification_isolates_long_waits_from_control_calls() {
+        assert!(is_blocking_wait_request(
+            &json!({ "method": "tools/call", "params": { "name": "wait_for_event", "arguments": {} } })
+        ));
+        assert!(is_blocking_wait_request(
+            &json!({ "method": "tools/call", "params": { "name": "human_ask", "arguments": {} } })
+        ));
+        assert!(is_blocking_wait_request(
+            &json!({ "method": "tools/call", "params": { "name": "avatar_walk_to", "arguments": { "wait": true } } })
+        ));
+        assert!(!is_blocking_wait_request(
+            &json!({ "method": "tools/call", "params": { "name": "avatar_walk_to", "arguments": { "wait": false } } })
+        ));
+        assert!(!is_blocking_wait_request(
+            &json!({ "method": "tools/call", "params": { "name": "avatar_stop", "arguments": {} } })
+        ));
+        assert!(!is_blocking_wait_request(
+            &json!({ "method": "tools/call", "params": { "name": "control_release", "arguments": {} } })
+        ));
+    }
+
+    #[test]
+    fn reconcile_sse_instance_cursor_resets_cursor_on_viewer_restart() {
+        let mut instance_id = None;
+        let mut last_event_id = Some(42);
+        reconcile_sse_instance_cursor(&mut instance_id, &mut last_event_id, Some("inst-a".into()));
+        assert_eq!(instance_id.as_deref(), Some("inst-a"));
+        assert_eq!(last_event_id, Some(42));
+
+        // Same instance keeps cursor.
+        reconcile_sse_instance_cursor(&mut instance_id, &mut last_event_id, Some("inst-a".into()));
+        assert_eq!(last_event_id, Some(42));
+
+        // New instance (viewer restarted) resets cursor to None.
+        reconcile_sse_instance_cursor(&mut instance_id, &mut last_event_id, Some("inst-b".into()));
+        assert_eq!(instance_id.as_deref(), Some("inst-b"));
+        assert_eq!(last_event_id, None);
     }
 }

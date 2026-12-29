@@ -180,6 +180,7 @@ impl Drop for EventSseGuard {
 /// Shared viewer event bus supporting independent per-session subscriptions/cursors,
 /// live SSE broadcast, and blocking `wait_for` queries.
 pub struct EventBus {
+    instance_id: String,
     state: Mutex<BusState>,
     tx: broadcast::Sender<Arc<McpEvent>>,
 }
@@ -194,6 +195,7 @@ impl EventBus {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
+            instance_id: uuid::Uuid::new_v4().to_string(),
             state: Mutex::new(BusState {
                 next_seq: 0,
                 buffer: VecDeque::with_capacity(MAX_EVENTS_BUFFER),
@@ -203,6 +205,12 @@ impl EventBus {
             }),
             tx,
         }
+    }
+
+    /// Unique identifier for this viewer/EventBus instance so reconnecting SSE
+    /// proxies detect restarts and reset stale `Last-Event-ID` cursors.
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 
     /// Marks `session_id` as having an active SSE stream so idle pruning will

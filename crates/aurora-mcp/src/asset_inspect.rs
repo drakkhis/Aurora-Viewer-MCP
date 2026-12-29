@@ -82,21 +82,108 @@ fn collect_allowed_roots() -> Vec<PathBuf> {
     allowed_roots
 }
 
-/// Reads at most `max_bytes` from `path` using a bounded reader to avoid
-/// TOCTOU file-growth OOMs after validation.
-pub fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, McpError> {
-    let file = std::fs::File::open(path).map_err(|e| McpError::InvalidParams(format!("cannot read '{}': {e}", path.display())))?;
+/// Opens `canonical_path` as a regular file inside `allowed_roots` without
+/// following symlinks or blocking on FIFOs/devices (`O_NOFOLLOW | O_NONBLOCK`
+/// on Unix), verifying `fstat` regular-file status, size bound, and inode
+/// identity against the validated path.
+pub(crate) fn open_confined_regular_file(
+    canonical_path: &Path,
+    allowed_roots: &[PathBuf],
+    max_bytes: Option<u64>,
+    display_path: &str,
+) -> Result<std::fs::File, McpError> {
+    if !allowed_roots.iter().any(|root| canonical_path.starts_with(root)) {
+        return Err(McpError::PermissionDenied(format!(
+            "path '{display_path}' is outside allowed asset roots"
+        )));
+    }
+
+    let pre_lmeta =
+        std::fs::symlink_metadata(canonical_path).map_err(|e| McpError::InvalidParams(format!("cannot stat '{display_path}': {e}")))?;
+    if pre_lmeta.file_type().is_symlink() {
+        return Err(McpError::PermissionDenied(format!("refusing to open symlink '{display_path}'")));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(canonical_path).map_err(|e| {
+        #[cfg(unix)]
+        let is_symlink_loop = e.raw_os_error() == Some(libc::ELOOP);
+        #[cfg(not(unix))]
+        let is_symlink_loop = false;
+        if is_symlink_loop || e.kind() == std::io::ErrorKind::PermissionDenied {
+            McpError::PermissionDenied(format!("cannot open '{display_path}': {e}"))
+        } else {
+            McpError::InvalidParams(format!("cannot open '{display_path}': {e}"))
+        }
+    })?;
+
+    let fmeta = file
+        .metadata()
+        .map_err(|e| McpError::InvalidParams(format!("cannot stat '{display_path}': {e}")))?;
+    if !fmeta.is_file() {
+        return Err(McpError::InvalidParams(format!("'{display_path}' is not a regular file")));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let lmeta =
+            std::fs::symlink_metadata(canonical_path).map_err(|e| McpError::InvalidParams(format!("cannot stat '{display_path}': {e}")))?;
+        if lmeta.file_type().is_symlink() || lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err(McpError::PermissionDenied(format!(
+                "path '{display_path}' changed concurrently during open"
+            )));
+        }
+    }
+
+    if let Some(limit) = max_bytes
+        && fmeta.len() > limit
+    {
+        return Err(McpError::InvalidParams(format!(
+            "file '{display_path}' ({} bytes) exceeds maximum allowed size ({limit} bytes)",
+            fmeta.len()
+        )));
+    }
+
+    Ok(file)
+}
+
+/// Reads at most `max_bytes` from an already-opened regular file handle.
+pub(crate) fn read_bounded_from_file(file: std::fs::File, display_path: &str, max_bytes: u64) -> Result<Vec<u8>, McpError> {
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| McpError::InvalidParams(format!("cannot read '{}': {e}", path.display())))?;
+        .map_err(|e| McpError::InvalidParams(format!("cannot read '{display_path}': {e}")))?;
     if buf.len() as u64 > max_bytes {
         return Err(McpError::InvalidParams(format!(
-            "file '{}' exceeds maximum allowed size ({max_bytes} bytes)",
-            path.display()
+            "file '{display_path}' exceeds maximum allowed size ({max_bytes} bytes)"
         )));
     }
     Ok(buf)
+}
+
+/// Reads at most `max_bytes` from `path` using `O_NOFOLLOW | O_NONBLOCK` and a
+/// bounded reader to avoid symlink/FIFO opens and TOCTOU file-growth OOMs.
+pub fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, McpError> {
+    let allowed_roots = collect_allowed_roots();
+    let file = open_confined_regular_file(path, &allowed_roots, Some(max_bytes), &path.display().to_string())?;
+    read_bounded_from_file(file, &path.display().to_string(), max_bytes)
+}
+
+/// Validates `raw_path` against allowed roots/extensions, opens it once without
+/// following a swapped symlink, and reads up to `max_bytes` from that same handle.
+pub fn read_validated_local_file(raw_path: &str, allowed_exts: &[&str], max_bytes: u64) -> Result<(PathBuf, Vec<u8>), McpError> {
+    let canonical = validate_local_file_path(raw_path, allowed_exts, Some(max_bytes))?;
+    let allowed_roots = collect_allowed_roots();
+    let file = open_confined_regular_file(&canonical, &allowed_roots, Some(max_bytes), raw_path.trim())?;
+    let bytes = read_bounded_from_file(file, raw_path.trim(), max_bytes)?;
+    Ok((canonical, bytes))
 }
 
 /// Validates that `raw_path` points to a regular file with an allowed extension
@@ -164,8 +251,7 @@ pub fn validate_local_file_path(raw_path: &str, allowed_exts: &[&str], max_bytes
 }
 
 pub fn inspect_local_asset(file_path: &str) -> Result<Value, McpError> {
-    let path = validate_local_file_path(file_path, ALLOWED_ASSET_EXTENSIONS, Some(MAX_INSPECT_ASSET_BYTES))?;
-    let bytes = read_bounded_bytes(&path, MAX_INSPECT_ASSET_BYTES)?;
+    let (path, bytes) = read_validated_local_file(file_path, ALLOWED_ASSET_EXTENSIONS, MAX_INSPECT_ASSET_BYTES)?;
 
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
@@ -612,5 +698,26 @@ mod tests {
         assert_eq!(tga_res["width"], 4);
         assert_eq!(tga_res["height"], 4);
         assert_eq!(tga_res["power_of_two"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_confined_regular_file_rejects_symlink_escape() {
+        let base = std::env::temp_dir().join(format!("aurora-confined-test-{}", uuid::Uuid::new_v4().simple()));
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&allowed).expect("create allowed");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        let secret = outside.join("secret.png");
+        std::fs::write(&secret, b"secret").expect("write secret");
+        let link = allowed.join("escape.png");
+        std::os::unix::fs::symlink(&secret, &link).expect("create symlink");
+        let canon_allowed = allowed.canonicalize().expect("canon allowed");
+
+        assert!(matches!(
+            open_confined_regular_file(&link, &[canon_allowed], Some(1024), "escape.png"),
+            Err(McpError::PermissionDenied(_))
+        ));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

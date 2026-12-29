@@ -63,6 +63,8 @@ pub struct McpPolicy {
     pub supervised_pay_threshold: i32,
     pub supervised_upload_threshold: i32,
     pub policy_path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub load_error: Option<String>,
 }
 
 impl Default for McpPolicy {
@@ -79,25 +81,94 @@ impl Default for McpPolicy {
             supervised_pay_threshold: 10,
             supervised_upload_threshold: 10,
             policy_path: None,
+            load_error: None,
         }
     }
 }
 
 impl McpPolicy {
+    /// Fail-closed locked policy returned when an explicitly configured policy
+    /// file cannot be read or parsed.
+    pub fn fail_closed(path: PathBuf, reason: impl Into<String>) -> Self {
+        Self {
+            mode: PolicyMode::Locked,
+            max_pay_lindens: 0,
+            session_pay_limit: 0,
+            upload_budget: 0,
+            debit_allow: "self".to_owned(),
+            settings_allow: Vec::new(),
+            ask_deny_on_timeout: true,
+            destructive_hints: true,
+            supervised_pay_threshold: 0,
+            supervised_upload_threshold: 0,
+            policy_path: Some(path),
+            load_error: Some(reason.into()),
+        }
+    }
+
+    /// Loads policy from an explicit path (failing closed to `PolicyMode::Locked`
+    /// on missing/unreadable/malformed files) and applies env overrides only when
+    /// the policy loaded cleanly.
+    pub fn load_explicit_file(path: PathBuf) -> Self {
+        match Self::try_load_file(&path) {
+            Ok(mut policy) => {
+                policy.apply_env();
+                policy
+            }
+            Err(reason) => {
+                log::error!(
+                    "mcp policy: failed to load explicit AURORA_MCP_POLICY_FILE {}: {reason}; failing closed to Locked",
+                    path.display()
+                );
+                Self::fail_closed(path, reason)
+            }
+        }
+    }
+
+    fn try_load_file(path: &std::path::Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read policy file: {e}"))?;
+        let map = if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            parse_json_flat_strict(&text)?
+        } else {
+            parse_simple_toml_strict(&text)?
+        };
+        if let Some(m) = get_str(&map, "mode").or_else(|| get_str(&map, "policy"))
+            && PolicyMode::parse(&m).is_none()
+        {
+            return Err(format!("unrecognized policy mode '{m}'"));
+        }
+        let mut policy = Self::default();
+        policy.apply_map(&map);
+        policy.policy_path = Some(path.to_path_buf());
+        Ok(policy)
+    }
+
     /// Loads policy from `$AURORA_MCP_POLICY_FILE` (or `~/.config/aurora/mcp-policy.{toml,json}`)
     /// and applies `AURORA_MCP_*` environment variable overrides on top.
+    ///
+    /// When `AURORA_MCP_POLICY_FILE` is explicitly set and cannot be read or parsed,
+    /// fails closed to [`PolicyMode::Locked`] with zero budgets rather than silently
+    /// falling back to the autonomous default.
     pub fn from_env_and_file() -> Self {
+        if let Some(explicit) = std::env::var_os("AURORA_MCP_POLICY_FILE").filter(|s| !s.is_empty()) {
+            return Self::load_explicit_file(PathBuf::from(explicit));
+        }
         let mut policy = Self::default();
-        if let Some(path) = discover_policy_file()
-            && let Ok(text) = std::fs::read_to_string(&path)
-        {
-            let map = if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                parse_json_flat(&text)
-            } else {
-                parse_simple_toml(&text)
-            };
-            policy.apply_map(&map);
-            policy.policy_path = Some(path);
+        if let Some(path) = discover_default_policy_file() {
+            match Self::try_load_file(&path) {
+                Ok(loaded) => policy = loaded,
+                Err(reason) => {
+                    log::error!(
+                        "mcp policy: failed to load default policy file {}: {reason}; failing closed to Locked",
+                        path.display()
+                    );
+                    return Self::fail_closed(path, reason);
+                }
+            }
         }
         policy.apply_env();
         policy
@@ -448,11 +519,7 @@ impl ApprovalQueue {
     }
 }
 
-fn discover_policy_file() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("AURORA_MCP_POLICY_FILE").filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(explicit);
-        return p.exists().then_some(p);
-    }
+fn discover_default_policy_file() -> Option<PathBuf> {
     let config_dir = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -470,11 +537,12 @@ fn discover_policy_file() -> Option<PathBuf> {
     json_path.exists().then_some(json_path)
 }
 
-fn parse_json_flat(text: &str) -> HashMap<String, Value> {
-    let mut out = HashMap::new();
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(text) else {
-        return out;
+fn parse_json_flat_strict(text: &str) -> Result<HashMap<String, Value>, String> {
+    let value: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON policy: {e}"))?;
+    let Value::Object(root) = value else {
+        return Err("JSON policy root must be an object".into());
     };
+    let mut out = HashMap::new();
     for (k, v) in root {
         if let Value::Object(sub) = v {
             for (sk, sv) in sub {
@@ -484,7 +552,40 @@ fn parse_json_flat(text: &str) -> HashMap<String, Value> {
             out.insert(k, v);
         }
     }
-    out
+    Ok(out)
+}
+
+fn parse_simple_toml_strict(text: &str) -> Result<HashMap<String, Value>, String> {
+    let mut out = HashMap::new();
+    let mut section = String::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+                return Err(format!("invalid TOML section header on line {}", idx + 1));
+            };
+            section = inner.trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((raw_k, raw_v)) = line.split_once('=') else {
+            return Err(format!("invalid TOML entry on line {} (expected key = value)", idx + 1));
+        };
+        let key = raw_k.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Err(format!("empty TOML key on line {}", idx + 1));
+        }
+        let Some(val) = parse_toml_value(raw_v.trim()) else {
+            return Err(format!("invalid TOML value for '{key}' on line {}", idx + 1));
+        };
+        if !section.is_empty() {
+            out.insert(format!("{section}.{key}"), val.clone());
+        }
+        out.entry(key).or_insert(val);
+    }
+    Ok(out)
 }
 
 /// Lightweight zero-dependency TOML subset parser supporting `#` comments,
@@ -755,5 +856,29 @@ settings_allow = ["camera.fov", "draw_distance"]
                 "{tool} must require approval"
             );
         }
+    }
+
+    #[test]
+    fn explicit_policy_file_missing_or_malformed_fails_closed_to_locked() {
+        let missing = std::env::temp_dir().join(format!("aurora-missing-policy-{}.toml", Uuid::new_v4().simple()));
+        let p = McpPolicy::load_explicit_file(missing);
+        assert_eq!(p.mode, PolicyMode::Locked);
+        assert_eq!(p.max_pay_lindens, 0);
+        assert_eq!(p.upload_budget, 0);
+        assert!(p.load_error.is_some());
+
+        let bad_json = std::env::temp_dir().join(format!("aurora-bad-policy-{}.json", Uuid::new_v4().simple()));
+        std::fs::write(&bad_json, "{not valid json").expect("write bad json");
+        let p2 = McpPolicy::load_explicit_file(bad_json.clone());
+        assert_eq!(p2.mode, PolicyMode::Locked);
+        assert!(p2.load_error.is_some());
+        let _ = std::fs::remove_file(&bad_json);
+
+        let bad_toml = std::env::temp_dir().join(format!("aurora-bad-policy-{}.toml", Uuid::new_v4().simple()));
+        std::fs::write(&bad_toml, "mode = \"supervised\"\nthis is not valid toml\n").expect("write bad toml");
+        let p3 = McpPolicy::load_explicit_file(bad_toml.clone());
+        assert_eq!(p3.mode, PolicyMode::Locked);
+        assert!(p3.load_error.is_some());
+        let _ = std::fs::remove_file(&bad_toml);
     }
 }

@@ -1,6 +1,5 @@
 //! Off-thread Viewport PNG Encoding, Downscaling, Orbit Manifests, and Visual Image Diffing.
 
-use crate::asset_inspect::validate_local_file_path;
 use crate::bridge::{CaptureBufferType, McpError, RawCapturedFrame};
 use base64::Engine;
 use image::{ImageBuffer, Rgba, RgbaImage, imageops::FilterType};
@@ -155,9 +154,9 @@ pub fn read_capture_manifest(key: &str) -> Result<serde_json::Value, McpError> {
     };
     let refuse = || McpError::PermissionDenied(format!("'{key}' is not a capture manifest in {}", dir.display()));
     let canon_dir = dir.canonicalize().map_err(|_| refuse())?;
-    let canon = candidate
-        .canonicalize()
-        .map_err(|e| McpError::InvalidParams(format!("cannot read manifest '{key}': {e}")))?;
+    // Always return the same PermissionDenied error when resolution or confinement
+    // fails so callers cannot probe for file existence outside `capture_output_dir`.
+    let canon = candidate.canonicalize().map_err(|_| refuse())?;
     let name_ok = canon
         .file_name()
         .and_then(|n| n.to_str())
@@ -165,11 +164,9 @@ pub fn read_capture_manifest(key: &str) -> Result<serde_json::Value, McpError> {
     if !canon.starts_with(&canon_dir) || !name_ok {
         return Err(refuse());
     }
-    let meta = std::fs::metadata(&canon).map_err(|e| McpError::InvalidParams(format!("cannot read manifest '{key}': {e}")))?;
-    if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
-        return Err(refuse());
-    }
-    let bytes = crate::asset_inspect::read_bounded_bytes(&canon, MAX_MANIFEST_BYTES).map_err(|_| refuse())?;
+    let file =
+        crate::asset_inspect::open_confined_regular_file(&canon, &[canon_dir], Some(MAX_MANIFEST_BYTES), key).map_err(|_| refuse())?;
+    let bytes = crate::asset_inspect::read_bounded_from_file(file, key, MAX_MANIFEST_BYTES).map_err(|_| refuse())?;
     let text = String::from_utf8(bytes).map_err(|e| McpError::InvalidParams(format!("invalid manifest UTF-8: {e}")))?;
     serde_json::from_str(&text).map_err(|e| McpError::InvalidParams(format!("invalid manifest JSON: {e}")))
 }
@@ -280,9 +277,8 @@ const MAX_COMPARE_PIXELS: u64 = 16 * 1024 * 1024;
 /// Maximum total decoded RGBA working-set budget (reference + observed + diff = 3 RGBA images).
 const MAX_COMPARE_WORKING_BYTES: u64 = 256 * 1024 * 1024;
 
-fn check_compare_image_dimensions(path: &Path, display_path: &str) -> Result<(u32, u32), McpError> {
-    let reader = image::ImageReader::open(path)
-        .map_err(|e| McpError::InvalidParams(format!("cannot open '{display_path}': {e}")))?
+fn check_compare_image_dimensions(bytes: &[u8], display_path: &str) -> Result<(u32, u32), McpError> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| McpError::InvalidParams(format!("cannot detect image format for '{display_path}': {e}")))?;
     let (w, h) = reader
@@ -313,20 +309,23 @@ fn check_compare_image_dimensions(path: &Path, display_path: &str) -> Result<(u3
 /// Compare two images on disk (`image_compare`), computing RMSE, MAE, max channel
 /// difference, changed pixel percentage, and writing a visual diff PNG.
 pub fn compare_images(reference_path: &str, observed_path: &str) -> Result<Value, McpError> {
-    let ref_path = validate_local_file_path(reference_path, ALLOWED_IMAGE_EXTENSIONS, Some(MAX_COMPARE_IMAGE_BYTES))?;
-    let obs_path = validate_local_file_path(observed_path, ALLOWED_IMAGE_EXTENSIONS, Some(MAX_COMPARE_IMAGE_BYTES))?;
-    let ref_dims = check_compare_image_dimensions(&ref_path, reference_path)?;
-    let obs_dims = check_compare_image_dimensions(&obs_path, observed_path)?;
+    // Read each confined image ONCE via an O_NOFOLLOW regular-file handle so
+    // header dimension checks and decoding inspect identical bytes with no TOCTOU.
+    let (_, ref_bytes) =
+        crate::asset_inspect::read_validated_local_file(reference_path, ALLOWED_IMAGE_EXTENSIONS, MAX_COMPARE_IMAGE_BYTES)?;
+    let (_, obs_bytes) = crate::asset_inspect::read_validated_local_file(observed_path, ALLOWED_IMAGE_EXTENSIONS, MAX_COMPARE_IMAGE_BYTES)?;
+    let ref_dims = check_compare_image_dimensions(&ref_bytes, reference_path)?;
+    let obs_dims = check_compare_image_dimensions(&obs_bytes, observed_path)?;
     if ref_dims != obs_dims {
         return Err(McpError::InvalidParams(format!(
             "image dimensions differ: reference is {}x{}, observed is {}x{}",
             ref_dims.0, ref_dims.1, obs_dims.0, obs_dims.1
         )));
     }
-    let ref_img = image::open(&ref_path)
+    let ref_img = image::load_from_memory(&ref_bytes)
         .map_err(|e| McpError::InvalidParams(format!("cannot open reference '{reference_path}': {e}")))?
         .to_rgba8();
-    let obs_img = image::open(&obs_path)
+    let obs_img = image::load_from_memory(&obs_bytes)
         .map_err(|e| McpError::InvalidParams(format!("cannot open observed '{observed_path}': {e}")))?
         .to_rgba8();
 
@@ -453,7 +452,12 @@ mod tests {
         let _ = std::fs::remove_file(&outside);
 
         let missing_id = format!("nonexistent-{}", uuid::Uuid::new_v4().simple());
-        assert!(matches!(read_capture_manifest(&missing_id), Err(McpError::InvalidParams(_))));
+        assert!(matches!(read_capture_manifest(&missing_id), Err(McpError::PermissionDenied(_))));
+        let missing_outside = std::env::temp_dir().join(format!("missing-outside-{}.json", uuid::Uuid::new_v4().simple()));
+        assert!(matches!(
+            read_capture_manifest(&missing_outside.display().to_string()),
+            Err(McpError::PermissionDenied(_))
+        ));
 
         let id = uuid::Uuid::new_v4().to_string();
         let inside = capture_output_dir().join(format!("manifest-{id}.json"));

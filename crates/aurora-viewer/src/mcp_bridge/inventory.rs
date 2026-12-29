@@ -124,6 +124,12 @@ impl App {
         };
         let mut items = Vec::new();
         for id in &item_ids {
+            if self.mcp_bridge.is_inventory_item_reserved(id) {
+                let _ = reply_tx.send(Err(McpError::PermissionDenied(format!(
+                    "item {id} is reserved by an in-flight task_item_add replacement"
+                ))));
+                return;
+            }
             let Some(it) = inv.items.get(id) else {
                 let _ = reply_tx.send(Err(McpError::InvalidParams(format!(
                     "no item {id} in your inventory (folders are not deleted by this tool)"
@@ -287,6 +293,12 @@ impl App {
         timeout_ms: u64,
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
+        if let Some(id) = ids.iter().find(|id| self.mcp_bridge.is_inventory_item_reserved(id)) {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(format!(
+                "item {id} is reserved by an in-flight task_item_add replacement"
+            ))));
+            return;
+        }
         let target = match (target_folder_id, target_folder_path.as_deref()) {
             (Some(fid), _) => {
                 if !self.world.inventory.folders.contains_key(&fid) {
@@ -360,6 +372,12 @@ impl App {
         timeout_ms: u64,
         reply_tx: oneshot::Sender<Result<ViewerResponse, McpError>>,
     ) {
+        if self.mcp_bridge.is_inventory_item_reserved(&id) {
+            let _ = reply_tx.send(Err(McpError::PermissionDenied(format!(
+                "item {id} is reserved by an in-flight task_item_add replacement"
+            ))));
+            return;
+        }
         let inv = &self.world.inventory;
         if !rules::renameable(inv, id) {
             let _ = reply_tx.send(Err(McpError::PermissionDenied(
@@ -438,6 +456,11 @@ impl App {
         target_folder_path: Option<String>,
         as_links: bool,
     ) -> Result<ViewerResponse, McpError> {
+        if let Some(id) = ids.iter().find(|id| self.mcp_bridge.is_inventory_item_reserved(id)) {
+            return Err(McpError::PermissionDenied(format!(
+                "item {id} is reserved by an in-flight task_item_add replacement"
+            )));
+        }
         let target = match (target_folder_id, target_folder_path.as_deref()) {
             (Some(fid), _) => {
                 if !self.world.inventory.folders.contains_key(&fid) {

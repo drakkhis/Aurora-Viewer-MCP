@@ -508,6 +508,10 @@ pub struct McpBridge {
     pub(crate) early_copied_folders: HashMap<Uuid, Result<Uuid, String>>,
     pub(crate) mcp_owned_notecard_requests: HashSet<Uuid>,
     pub(crate) early_notecard_saves: HashMap<Uuid, Result<Uuid, String>>,
+    /// Incoming agent-inventory items reserved across an async `replace: true`
+    /// task-contents replacement so concurrent MCP/UI operations cannot consume
+    /// a no-copy item after the original has been removed.
+    pub(crate) reserved_inventory_items: HashSet<Uuid>,
     pending_takes: VecDeque<PendingTake>,
     claimed_take_item_ids: HashSet<Uuid>,
     pending_saves: VecDeque<PendingSaveToContents>,
@@ -606,6 +610,10 @@ impl McpBridge {
     #[inline]
     pub(super) fn has_pending_capture(&self) -> bool {
         !self.pending_captures.is_empty()
+    }
+
+    pub(crate) fn is_inventory_item_reserved(&self, id: &Uuid) -> bool {
+        self.reserved_inventory_items.contains(id)
     }
 
     #[inline]
@@ -5959,8 +5967,24 @@ impl App {
                 );
             }
             Some(crate::ui::agent_control::AgentControlAction::Mode(mode)) => {
-                leases.set_mode(mode);
-                events.publish("lease", "HumanModeChanged", json!({ "mode": mode }));
+                if mode == aurora_mcp::HumanMode::Hold {
+                    let previous_owner = view.active.as_ref().map(|a| a.owner.clone());
+                    self.mcp_bridge.voice_transmit_lease = None;
+                    self.voice.set_transmit(self.talking());
+                    let rollbacks = leases.human_take_back();
+                    self.mcp_apply_rollbacks(rollbacks);
+                    if previous_owner.is_some() {
+                        events.publish(
+                            "lease",
+                            "LeaseTakenBack",
+                            json!({ "previous_owner": previous_owner, "mode": "hold" }),
+                        );
+                    }
+                    events.publish("lease", "HumanModeChanged", json!({ "mode": mode }));
+                } else {
+                    leases.set_mode(mode);
+                    events.publish("lease", "HumanModeChanged", json!({ "mode": mode }));
+                }
             }
             None => {}
         }

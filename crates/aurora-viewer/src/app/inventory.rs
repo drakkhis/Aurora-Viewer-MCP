@@ -629,6 +629,18 @@ impl App {
         editor: Uuid,
         places_folder: Option<Uuid>,
     ) -> bool {
+        if !self.mcp_bridge.reserved_inventory_items.is_empty() {
+            let touches_reserved = change.removed.iter().any(|id| self.mcp_bridge.is_inventory_item_reserved(id))
+                || change.operations.iter().any(|op| match op {
+                    aurora_net::inventory::operations::Operation::Patch { id, .. }
+                    | aurora_net::inventory::operations::Operation::Delete { id, .. }
+                    | aurora_net::inventory::operations::Operation::Purge(id) => self.mcp_bridge.is_inventory_item_reserved(id),
+                    _ => false,
+                });
+            if touches_reserved {
+                return false;
+            }
+        }
         // the clipboard is shared by both panes: the main window holds it
         let cut = std::mem::take(&mut self.inventory_ui.consume_clipboard);
         if let Some(change) = self

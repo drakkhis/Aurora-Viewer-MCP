@@ -391,6 +391,9 @@ impl App {
                         self.mcp_bridge.mcp_owned_notecard_requests.remove(request_id);
                         self.mcp_bridge.early_notecard_saves.remove(request_id);
                     }
+                    Stage::RemoveThenAdd { inventory_item, .. } => {
+                        self.mcp_bridge.reserved_inventory_items.remove(inventory_item);
+                    }
                     _ => {}
                 }
                 let what = match &p.stage {
@@ -564,7 +567,7 @@ impl App {
                 };
                 let (name, bytes, replace) = (name.clone(), *bytes, *replace);
                 let note = json!({ "name": name, "bytes": bytes, "inventory_copy": made.to_string() });
-                self.add_item(p, made, false, replace, items, note, now)
+                self.add_item(p, made, false, replace, false, items, note, now)
             }
             Stage::RemoveThenAdd {
                 old,
@@ -578,7 +581,9 @@ impl App {
                 {
                     let (inv_item, running, note) = (*inventory_item, *running, note.clone());
                     let items = items.to_vec();
-                    return self.add_item(p, inv_item, running, false, items, note, now);
+                    let res = self.add_item(p, inv_item, running, false, true, items, note, now);
+                    self.mcp_bridge.reserved_inventory_items.remove(&inv_item);
+                    return res;
                 }
                 if now.duration_since(*last_list) >= RELIST_EVERY {
                     *last_list = now;
@@ -781,7 +786,7 @@ impl App {
                 inventory_item,
                 running,
                 replace,
-            } => self.add_item(p, inventory_item, running, replace, items, json!({}), now),
+            } => self.add_item(p, inventory_item, running, replace, false, items, json!({}), now),
             ContentsOp::Notecard { name, body, replace } => {
                 if !replace && items.iter().any(|it| it.name == name) {
                     return Some(Err(McpError::InvalidParams(format!(
@@ -836,10 +841,16 @@ impl App {
         inventory_item: Uuid,
         running: bool,
         replace: bool,
+        from_reserved: bool,
         items: Vec<TaskItem>,
         note: Value,
         now: Instant,
     ) -> Option<Result<ViewerResponse, McpError>> {
+        if !from_reserved && self.mcp_bridge.is_inventory_item_reserved(&inventory_item) {
+            return Some(Err(McpError::InvalidParams(format!(
+                "inventory item {inventory_item} is reserved by an in-flight replacement; retry shortly"
+            ))));
+        }
         let Some(item) = self.world.inventory.items.get(&inventory_item).cloned() else {
             return Some(Err(McpError::InvalidParams(format!(
                 "no item {inventory_item} in your inventory (inventory_search finds it)"
@@ -886,6 +897,15 @@ impl App {
                     item.name
                 ))));
             }
+            if !self.build.contents_removable(&self.world, idx) {
+                return Some(Err(McpError::PermissionDenied(
+                    "cannot remove existing item from this object's contents".into(),
+                )));
+            }
+            // Reserve the incoming agent-inventory item BEFORE removing `old` so
+            // concurrent MCP/UI operations cannot consume a no-copy item during
+            // the async remove-then-add wait.
+            self.mcp_bridge.reserved_inventory_items.insert(inventory_item);
             let old = old.item_id;
             self.build.remove_item(&self.world, idx, old);
             self.flush_build();

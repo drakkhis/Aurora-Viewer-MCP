@@ -382,6 +382,7 @@ async fn handle_http_connection(
         let mut content_type: Option<String> = None;
         let mut header_session_id: Option<String> = None;
         let mut last_event_id: Option<u64> = None;
+        let mut client_instance_id: Option<String> = None;
         let mut header_count = 0usize;
         loop {
             let line = match tokio::time::timeout(HTTP_IO_TIMEOUT, read_line_limited(&mut reader, MAX_HTTP_LINE_BYTES)).await {
@@ -436,6 +437,8 @@ async fn handle_http_connection(
                     header_session_id = Some(v.to_owned());
                 } else if k == "last-event-id" {
                     last_event_id = v.parse::<u64>().ok();
+                } else if k == "x-aurora-instance-id" && is_valid_session_id(v) {
+                    client_instance_id = Some(v.to_owned());
                 }
             }
         }
@@ -563,7 +566,19 @@ async fn handle_http_connection(
 
             let stream = reader.into_inner();
             let (mut rd, mut wr) = stream.into_split();
-            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+            let instance_id = router.events.instance_id();
+            // If the client sent a cursor from a prior viewer instance (mismatched
+            // instance ID or sequence ahead of this fresh EventBus), reset the
+            // replay cursor to 0 so events from this new instance are not skipped.
+            if last_event_id.is_some()
+                && (client_instance_id.as_deref().is_some_and(|cid| cid != instance_id)
+                    || last_event_id.is_some_and(|last| last > router.events.last_seq()))
+            {
+                last_event_id = Some(0);
+            }
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Aurora-Instance-Id: {instance_id}\r\nConnection: keep-alive\r\n\r\n"
+            );
             if tokio::time::timeout(HTTP_IO_TIMEOUT, wr.write_all(headers.as_bytes()))
                 .await
                 .map_or(true, |r| r.is_err())
@@ -1663,5 +1678,61 @@ mod tests {
         get.read_to_end(&mut get_resp).await.unwrap();
         let get_str = String::from_utf8_lossy(&get_resp);
         assert!(get_str.starts_with("HTTP/1.1 404"), "terminated session GET must 404: {get_str}");
+    }
+
+    #[tokio::test]
+    async fn sse_ignores_stale_last_event_id_when_instance_id_changes() {
+        let (tx, _rx) = create_bridge_channels();
+        let handle = spawn_server(&tokio::runtime::Handle::current(), tx, Some(0)).expect("spawn server");
+        let addr = handle.bind_addr;
+        let auth = handle
+            .auth_token
+            .as_deref()
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+
+        handle.events.publish("nav", "FreshEvent", json!({ "ok": true }));
+
+        let mut sse = TcpStream::connect(addr).await.expect("connect sse");
+        let req = format!(
+            "GET /sse?sources=nav HTTP/1.1\r\nHost: {addr}\r\n{auth}Last-Event-ID: 99999\r\nX-Aurora-Instance-Id: old-viewer-instance\r\n\r\n"
+        );
+        sse.write_all(req.as_bytes()).await.unwrap();
+
+        let mut text = String::new();
+        let mut buf = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !text.contains("\"FreshEvent\"") {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for FreshEvent replay: {text}");
+            let n = tokio::time::timeout(rem, sse.read(&mut buf))
+                .await
+                .expect("read timeout")
+                .expect("read ok");
+            assert!(n > 0);
+            text.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        assert!(
+            text.to_ascii_lowercase().contains("x-aurora-instance-id:"),
+            "SSE response must emit X-Aurora-Instance-Id header: {text}"
+        );
+
+        // External SSE clients without X-Aurora-Instance-Id also recover when
+        // Last-Event-ID is ahead of the fresh server's sequence.
+        let mut sse2 = TcpStream::connect(addr).await.expect("connect sse2");
+        let req2 = format!("GET /sse?sources=nav HTTP/1.1\r\nHost: {addr}\r\n{auth}Last-Event-ID: 99999\r\n\r\n");
+        sse2.write_all(req2.as_bytes()).await.unwrap();
+        let mut text2 = String::new();
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !text2.contains("\"FreshEvent\"") {
+            let rem = deadline2.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for FreshEvent replay (seq regress): {text2}");
+            let n = tokio::time::timeout(rem, sse2.read(&mut buf))
+                .await
+                .expect("read timeout")
+                .expect("read ok");
+            assert!(n > 0);
+            text2.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
     }
 }

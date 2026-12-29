@@ -70,6 +70,8 @@ struct ActiveLease {
     rollbacks: Vec<RollbackAction>,
     /// Last time the holder presented this lease's id (any tool call).
     last_used: Instant,
+    /// True only when created implicitly via `AURORA_MCP_AUTO_LEASE=1`.
+    auto_acquired: bool,
 }
 
 /// How a caller matches the active lease.
@@ -733,6 +735,7 @@ impl LeaseManager {
             expires_at_unix_ms: expires_unix_ms,
             rollbacks: Vec::new(),
             last_used: now,
+            auto_acquired: false,
         };
         let snap = lease.snapshot(now);
         guard.active = Some(lease);
@@ -786,9 +789,15 @@ impl LeaseManager {
     /// auto-acquire if single-agent auto-lease mode is enabled).
     pub fn verify_for_mutation(&self, lease_id: Option<&str>) -> Result<String, McpError> {
         let now = Instant::now();
-        // Keep the same lock order as acquire_turn (shared -> inner) when
-        // auto_acquire may need to inspect HumanMode.
-        let shared = self.auto_acquire.then(|| self.lock_shared());
+        // Keep the same lock order as acquire_turn (shared -> inner) so Hold
+        // is enforced uniformly for both explicit and auto-acquired leases.
+        let sh = self.lock_shared();
+        if sh.mode == HumanMode::Hold {
+            return Err(McpError::LeaseConflict {
+                holder: "the person at the viewer (Hold)".to_owned(),
+                remaining_secs: 0,
+            });
+        }
         let mut guard = self.inner.lock();
         if guard.active.as_ref().is_some_and(|l| l.is_expired(now))
             && let Some(mut expired) = guard.active.take()
@@ -799,26 +808,28 @@ impl LeaseManager {
             }
         }
         self.sync_has_lease(&guard, now);
-        if let Some(active) = guard.active.as_ref() {
-            if !lease_id.is_some_and(|id| !id.is_empty() && id == active.lease_id) {
-                return Err(McpError::LeaseConflict {
-                    holder: active.owner.clone(),
-                    remaining_secs: active.expires_at.saturating_duration_since(now).as_secs(),
-                });
-            }
-            let id = active.lease_id.clone();
-            if let Some(active) = guard.active.as_mut() {
+        if let Some(active) = guard.active.as_mut() {
+            if lease_id.is_some_and(|id| !id.is_empty() && id == active.lease_id) {
                 active.last_used = now;
+                return Ok(active.lease_id.clone());
             }
-            return Ok(id);
+            // In single-agent auto-lease mode, consecutive ID-less mutations reuse
+            // the implicitly created auto-lease (never an explicit control_acquire
+            // lease) while still respecting Ask/Hold restrictions.
+            if lease_id.is_none_or(str::is_empty) && self.auto_acquire && active.auto_acquired {
+                if sh.mode == HumanMode::Ask {
+                    return Err(McpError::NoActiveLease);
+                }
+                active.last_used = now;
+                active.expires_at = now + active.ttl;
+                return Ok(active.lease_id.clone());
+            }
+            return Err(McpError::LeaseConflict {
+                holder: active.owner.clone(),
+                remaining_secs: active.expires_at.saturating_duration_since(now).as_secs(),
+            });
         }
-        if let Some(sh) = shared {
-            if sh.mode == HumanMode::Hold {
-                return Err(McpError::LeaseConflict {
-                    holder: "the person at the viewer (Hold)".to_owned(),
-                    remaining_secs: 0,
-                });
-            }
+        if self.auto_acquire {
             if sh.mode == HumanMode::Ask {
                 return Err(McpError::NoActiveLease);
             }
@@ -838,6 +849,7 @@ impl LeaseManager {
                 expires_at_unix_ms: expires_unix_ms,
                 rollbacks: Vec::new(),
                 last_used: now,
+                auto_acquired: true,
             });
             self.sync_has_lease(&guard, now);
             return Ok(lease_id);
@@ -1111,7 +1123,25 @@ mod tests {
         assert!(matches!(mgr.verify_for_mutation(None), Err(McpError::NoActiveLease)));
 
         mgr.set_mode(HumanMode::Auto);
-        assert!(mgr.verify_for_mutation(None).is_ok());
+        let first = mgr.verify_for_mutation(None).expect("first auto-lease mutation");
+        let second = mgr
+            .verify_for_mutation(None)
+            .expect("consecutive auto-lease mutation must reuse the auto lease");
+        assert_eq!(first, second);
+
+        // Hold must block mutations even when a caller presents an existing lease_id.
+        mgr.set_mode(HumanMode::Hold);
+        assert!(matches!(mgr.verify_for_mutation(Some(&first)), Err(McpError::LeaseConflict { .. })));
+
+        // Explicit control_acquire leases must NOT be hijacked by ID-less auto-lease calls.
+        mgr.release(Some(&first)).expect("release auto lease");
+        mgr.set_mode(HumanMode::Auto);
+        let explicit = granted(mgr.acquire_turn("explicit-owner", "work", 60, None, false));
+        assert!(matches!(mgr.verify_for_mutation(None), Err(McpError::LeaseConflict { .. })));
+        assert_eq!(
+            mgr.verify_for_mutation(Some(&explicit.lease_id)).expect("explicit id ok"),
+            explicit.lease_id
+        );
     }
 
     #[test]
