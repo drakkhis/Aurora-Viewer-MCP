@@ -2045,6 +2045,8 @@ impl Camera {
     pub fn restore_snapshot(&mut self, mut snapshot: Camera) {
         let live_free = self.free;
         let live_saved_user_free = self.saved_user_free;
+        let live_pos = self.position;
+        let live_target = self.target;
         let max_slot_id = self.next_free_slot_id.max(snapshot.next_free_slot_id);
         if let Some(snap_slot) = snapshot.free
             && snap_slot.for_agent
@@ -2054,6 +2056,10 @@ impl Camera {
                 if live_free.is_some() {
                     snapshot.free = live_free;
                     snapshot.saved_user_free = live_saved_user_free;
+                    if live_free.is_some_and(|cur| cur.for_agent) {
+                        snapshot.position = live_pos;
+                        snapshot.target = live_target;
+                    }
                 } else if let Some(user_cam) = snapshot.saved_user_free.take() {
                     let next_id = max_slot_id.wrapping_add(1).max(1);
                     snapshot.next_free_slot_id = next_id;
@@ -2069,6 +2075,14 @@ impl Camera {
                     snapshot.free = None;
                 }
             }
+        } else if live_free.is_some_and(|cur| cur.for_agent) {
+            // Preserve a newer live agent camera slot even when restoring a
+            // non-agent editor snapshot (e.g. shape editor / outfit portrait).
+            snapshot.free = live_free;
+            snapshot.saved_user_free = live_saved_user_free;
+            snapshot.position = live_pos;
+            snapshot.target = live_target;
+            snapshot.anim = None;
         }
         let preserved_next = max_slot_id.max(snapshot.next_free_slot_id);
         *self = snapshot;
@@ -11477,5 +11491,20 @@ mod tests {
             cam2.free().is_none(),
             "released agent camera with no user free cam must stay cleared"
         );
+
+        // Restoring a non-agent editor snapshot must preserve a newer live agent camera slot.
+        let mut cam3 = Camera::default();
+        let non_agent_snap = cam3.clone();
+        let agent_eye = Vec3::new(140.0, 145.0, 32.0);
+        let agent_focus = Vec3::new(140.0, 155.0, 30.0);
+        let live_slot = cam3.set_free_view(agent_eye, agent_focus, &mut w.agent, &s);
+        assert!(cam3.free_for_agent());
+        cam3.restore_snapshot(non_agent_snap);
+        assert!(
+            cam3.free_for_agent(),
+            "newer live agent camera must survive non-agent snapshot restore"
+        );
+        assert!(cam3.position.abs_diff_eq(agent_eye, 1e-4));
+        assert!(cam3.end_agent_free(live_slot, &s));
     }
 }

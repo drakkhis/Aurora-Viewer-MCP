@@ -9163,6 +9163,9 @@ impl App {
             aurora_render::pipeline_cache::flush(cache_wait);
         }
         self.drain_staging_for_exit(deadline);
+        if let Some(gfx) = self.gfx.as_mut() {
+            gfx.renderer.close_for_exit(cap(Duration::from_secs(3)));
+        }
         self.gfx = None;
         self.outside.exit();
         // Mirror ApplicationHandler::exiting: drop renderer/threads cleanly and
@@ -15339,9 +15342,19 @@ impl App {
             // still needs (and while it is paused: the tab is still shown)
             self.build.mesh_physics.apply(&mut self.scene.meshes);
             let huds_shown = self.huds_shown();
-            self.scene.build_huds(&self.world, [hud_w, hud_h], huds_shown, |id| {
-                gfx.renderer.records.get(id).map(|r| Mat4::from_cols_array_2d(&r.model))
-            });
+            if let Some(include_hud) = self.mcp_capture_hud_override() {
+                let saved_kept = self.world.kept_huds.clone();
+                self.world.kept_huds = (!include_hud).then(|| self.world.rlva_locked_huds());
+                let capture_huds_shown = include_hud || self.world.rlva_has_locked_hud();
+                self.scene.build_huds(&self.world, [hud_w, hud_h], capture_huds_shown, |id| {
+                    gfx.renderer.records.get(id).map(|r| Mat4::from_cols_array_2d(&r.model))
+                });
+                self.world.kept_huds = saved_kept;
+            } else {
+                self.scene.build_huds(&self.world, [hud_w, hud_h], huds_shown, |id| {
+                    gfx.renderer.records.get(id).map(|r| Mat4::from_cols_array_2d(&r.model))
+                });
+            }
             self.frame_profile.lap(Lap::Lists);
             if self.demo && std::env::var_os("AURORA_DEMO_ANIMESH").is_some() && self.frame_count.is_multiple_of(120) {
                 self.scene.log_demo_animesh(&self.world);
@@ -15559,7 +15572,8 @@ impl App {
         };
         // cloud scroll (LLEnvironment::updateCloudScroll: rate / 100 per
         // second), held still by the photo's light (pauseCloudScroll)
-        let cloud_dt = world_dt + std::mem::take(&mut self.mcp_bridge.offscreen_render_dt);
+        let offscreen_skipped_dt = std::mem::take(&mut self.mcp_bridge.offscreen_render_dt);
+        let cloud_dt = world_dt + offscreen_skipped_dt;
         if !self.photo_clouds_paused() {
             self.world.cloud_scroll += sky_frame.cloud_scroll_rate * cloud_dt / 100.0;
         }
@@ -15725,6 +15739,37 @@ impl App {
             let mut out = std::mem::take(&mut self.scene.lists.particles);
             let scene = &mut self.scene;
             scene.particles.set_preview(self.particle_editor.preview());
+            let second_cam = self
+                .second_camera_job
+                .map(|job| (job.eye, crate::scene::particles::pixel_meter_ratio(job.size[1] as f32, job.fov_y)));
+            // Catch up any elapsed time skipped during offscreen-GPU render
+            // throttling in bounded substeps so particle motion stays stable.
+            if offscreen_skipped_dt > 0.0 && !frozen && !scene_paused {
+                let mut rem = offscreen_skipped_dt.min(0.5);
+                while rem > 0.0 {
+                    let step = rem.min(0.05);
+                    rem -= step;
+                    out.clear();
+                    scene.particles.update(
+                        &mut gfx.renderer,
+                        &mut scene.textures,
+                        &mut self.world,
+                        step,
+                        false,
+                        false,
+                        self.camera.position,
+                        second_cam,
+                        pixel_meter_ratio,
+                        max_particles,
+                        self.settings.draw_distance,
+                        self.settings.attached_particles,
+                        &self.settings.particle_filters,
+                        &mut out,
+                        &mut scene.parts,
+                    );
+                }
+                out.clear();
+            }
             scene.particles.update(
                 &mut gfx.renderer,
                 &mut scene.textures,
@@ -15733,8 +15778,7 @@ impl App {
                 frozen,
                 scene_paused,
                 self.camera.position,
-                self.second_camera_job
-                    .map(|job| (job.eye, crate::scene::particles::pixel_meter_ratio(job.size[1] as f32, job.fov_y))),
+                second_cam,
                 pixel_meter_ratio,
                 max_particles,
                 self.settings.draw_distance,

@@ -1958,6 +1958,13 @@ impl Renderer {
         self.exit_device.at_exit = true;
     }
 
+    /// Shuts down the render thread within `wait` before dropping the renderer
+    /// so bounded shutdown paths (such as headless `CTRL_CLOSE_EVENT`) stay
+    /// within their OS deadline.
+    pub fn close_for_exit(&mut self, wait: Duration) {
+        self.host.close_within(wait);
+    }
+
     /// Staging memory shared with the background jobs (upload.rs).
     pub fn staging_pool(&self) -> Arc<StagingPool> {
         self.uploads.pool().clone()
