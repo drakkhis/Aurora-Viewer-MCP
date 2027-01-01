@@ -299,8 +299,10 @@ hundreds of Rust crates. We credit all of them, precisely, every time:
   each report's type (Bug, Feature, Task or Epic) and area labels, then
   reply directly on GitHub. A Bug is the report, `fix` the PR. An issue
   stays open if information or a validation is missing; it is closed after a
-  verified resolution and merge, or with an explanation for a duplicate / an
-  out-of-scope request. The rules are detailed in
+  verified resolution and merge, or with an explanation for a duplicate, an
+  out-of-scope request, or a report too old to tell (last seen two releases
+  or more before the current one): the agent shows you the list of those
+  first, and a reply reopens them. The rules are detailed in
   [AGENTS.md](AGENTS.md#15-github-issues-read-analyse-type-reply-and-close);
   the labels are created by `scripts/setup-labels.ps1`, which keeps the
   other labels.
@@ -362,6 +364,20 @@ hundreds of Rust crates. We credit all of them, precisely, every time:
     `\`; another language's own download, `python -c "…urlopen…"`). Keep an eye on new crash
     reports, and hide by hand what it missed (the comment's menu › Hide ›
     Spam).
+- **Issue reopen**: a reporter cannot reopen an issue the team closed, so
+  our closing comments say "reply here and we reopen it". The Issue reopen
+  workflow does it: when the reporter comments on an issue the team closed
+  as `not planned`, the issue opens again and a short comment tells them.
+  - It acts once per issue: if you close it again, it stays closed, and a
+    later reply is yours to read.
+  - It leaves alone the issues closed as completed, as a duplicate or by a
+    workflow (Crash triage), the comments of anyone but the reporter, and
+    the issues of the team. It never reads the comment: a mere "thank you"
+    reopens the issue too.
+  - The project board then puts the issue back in `Triage` by itself (its
+    "Item reopened" workflow), for the QA to sort again.
+  - `./scripts/issue-reopen.ps1 -Issue <number>` says what a reply would do
+    to an issue, without writing anything.
 - **The project board** (GitHub project Aurora Team Planning): the project
   manager sets each issue's Priority and milestone, which say what to work on
   first. Even when you ask for a task directly, the agent first looks for an
@@ -378,13 +394,15 @@ hundreds of Rust crates. We credit all of them, precisely, every time:
   `gh auth refresh -s project`. Every new issue lands on the board in the
   `Triage` Status (the board's "Auto-add to project" and "Item added to
   project" workflows): the QA sorts it (type, areas, Priority) and moves it
-  to `Todo`. The agents never take an issue out of `Triage` on their own.
+  to `Todo`. The agents never take an issue out of `Triage` on their own,
+  except one they have just reopened themselves.
 - **Dependabot** opens dependency update PRs every week; an agent can check
   them for you, and merges them if you agree.
 - **The wiki** is generated: after each merge that touches a guide, a
-  workflow copies the README, this guide, `ARCHITECTURE.md`, `NOTICE.md` and
-  the files of `docs/` to the Wiki tab, with a sidebar by audience (testers,
-  contributors, technical). Never edit a page in the wiki: it is replaced at
+  workflow copies this guide, `ARCHITECTURE.md`, `NOTICE.md` and the files of
+  `docs/` to the Wiki tab, with a sidebar by use (start, use, create, get
+  help, take part); its home is `docs/WIKI_HOME.md`. A guide too long for
+  GitHub, which cuts a wiki page near 500 KB, becomes several pages. Never edit a page in the wiki: it is replaced at
   the next run; edit the Markdown file in the repository. Two settings are
   needed once, by hand, on GitHub: create a first page in the Wiki tab (its
   content does not matter, the wiki does not exist before that), and tick
@@ -776,6 +794,52 @@ The **Disk** choice of the tools does the same as:
 The script only deletes Cargo build folders, and refuses to work during a
 build or when a viewer is open.
 
+## The QA routine
+
+Draws the same offline scenes (the plaza in each graphics preset, rain, snow,
+sea, clouds, night, lights, mirror, crowd, ray tracing...) with the newest beta
+and the last stable version, checks each one, and shows the pictures side by
+side. No login, no grid. In Claude Code, type:
+
+```
+/qa beta
+```
+
+Claude says what it is going to do, runs it, looks at the pictures, tells you
+in plain words what changed, asks you about what looks wrong, and drafts the
+report. It posts nothing until you say yes. Without Claude, the same run
+(Linux and macOS: with `pwsh`, PowerShell 7; if Windows says that running
+scripts is disabled, start it as
+`powershell -ExecutionPolicy Bypass -File scripts/qa.ps1 beta`):
+
+```powershell
+./scripts/qa.ps1 beta -Plan          # says what it would download and run, does nothing
+./scripts/qa.ps1 beta                # the whole run, then open the report it names
+./scripts/qa.ps1 beta -Scenes sea,fog
+./scripts/qa.ps1 beta -New target/debug/aurora-viewer.exe   # a viewer built here, against the stable version
+```
+
+- **Leave the PC alone meanwhile**, screen on and unlocked: about 40 viewer
+  windows open and close by themselves. Count 15 minutes on a fast PC.
+- **The versions** (about 115 MB each to download) come from the published
+  releases, are checked against their `.sha256`, and stay in
+  `QA\versions\`, in the project folder. Your installed viewer is not
+  touched. The run stops if the viewer that starts is not exactly the version
+  asked for. The betas of earlier runs are deleted.
+- **Your settings do not count and do not change**: every scene starts with
+  fresh settings of its own, and your `AURORA_*` variables are left out.
+- **A scene fails** when the viewer crashes, closes with an error, hangs,
+  takes no picture, writes a graphics error in its log, or did not draw what
+  the scene is for (the mirror, the lights' shadows, MetalFX, ray tracing,
+  the preset). A picture that differs from the old version is only a place to
+  look: rain, fog, water and avatars move by themselves. "Not in 0.9.15" is no
+  failure either: that version does not have the scene.
+- **The results** are in `QA\results\<date>\`: `report.html`, `summary.txt`,
+  and a picture and a log per scene. They name your computer's processor,
+  graphics card, driver and system. Your home folder, your account's name and
+  your sound devices are taken out, so the folder can be shared.
+- Testing a pull request, or on the grid, is not part of it yet.
+
 ## Where the files are
 
 The Windows packages check for updates at launch, in the background. "Skip
@@ -797,6 +861,7 @@ for the format of the packages and their policy.
 | Viewer code | `crates/` (see [ARCHITECTURE.md](ARCHITECTURE.md)) |
 | Task tracking | the AV project on It's a Plan (AGENTS.md section 6); tasks archived at releases before 2026-12-18 in [docs/TASKS_ARCHIVE.md](docs/TASKS_ARCHIVE.md) |
 | Agents' working folders | `work\`, in the project folder |
+| Versions and results of the QA routine — can be deleted safely | `QA\`, in the project folder |
 | Reference viewers' sources (Second Life viewer, Firestorm, Alchemy) | `secondlife-viewer\`, `phoenix-firestorm\`, `alchemy-viewer\`, in the project folder |
 | Settings, skins, layout | `%APPDATA%\Aurora\AuroraViewer\config\` |
 | Conversation history (text files, per account and per grid; Preferences › Chat to open it, turn it off or erase it) | `%APPDATA%\Aurora\AuroraViewer\config\accounts\<account uuid>\chat_logs\<grid>\` |

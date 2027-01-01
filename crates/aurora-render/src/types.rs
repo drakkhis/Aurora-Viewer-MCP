@@ -396,6 +396,15 @@ impl Default for DrawRecord {
 }
 
 impl DrawRecord {
+    /// Facts baked into the split colour pipelines. Only the reserved
+    /// constant maps qualify, even while a real texture is still loading.
+    pub(crate) fn blend_color_only(&self) -> bool {
+        use flags::*;
+        let excluded = PBR | LEGACY_MAT | EMISSIVE_MASK | PORTAL_EFFECT | ALPHA_MASK | TERRAIN;
+        self.flags[0] & (SKINNED | ALPHA_BLEND | excluded) == (SKINNED | ALPHA_BLEND)
+            && self.tex[1..] == [crate::textures::FLAT_NORMAL, crate::textures::WHITE, crate::textures::WHITE]
+    }
+
     /// Bit of `identity[2]`: a foliage texture, a Linden tree or grass
     /// (Aurora Weather's canopy map, object.wgsl `fs_canopy`; worn objects
     /// never count).
@@ -824,6 +833,9 @@ pub struct DrawLists {
     /// Filled at packet submission from this frame's draw records, in
     /// the order of the rigged prefix. Missing entries keep every face.
     pub blend_coverage: Vec<RiggedCoverage>,
+    /// Colour-only material eligibility in the submitted rigged prefix.
+    /// Empty outside the two split passes and before packet submission.
+    pub blend_color_only: Vec<bool>,
     /// How those rigged faces write their depth.
     pub blend_depth_mode: RiggedBlendDepth,
     /// `RiggedBlendDepth::Exact` is what is asked, but the faces are given
@@ -847,6 +859,10 @@ pub struct DrawLists {
     pub blend_glow: Vec<bool>,
     /// Per `blend` entry: select the unculled twin only for double-sided faces.
     pub blend_double_sided: Vec<bool>,
+    /// Per `blend` entry: the avatar it belongs to is marked with water or
+    /// snow. Filled as the frame is handed over, with the marks its palettes
+    /// went out with; empty where nobody is.
+    pub blend_weather: Vec<bool>,
     /// Per `blend_under_water` entry: the same sidedness rule before water.
     pub blend_under_double_sided: Vec<bool>,
     pub shadow_casters: Vec<ShadowCaster>,
@@ -995,6 +1011,19 @@ pub struct ImpostorSprite {
 }
 
 impl DrawLists {
+    /// An Exact view can temporarily arrive sorted while short of memory.
+    pub(crate) fn split_materials(&self) -> bool {
+        !self.blend_exact_held && matches!(self.blend_depth_mode, RiggedBlendDepth::Split | RiggedBlendDepth::Layers)
+    }
+
+    /// Keep a mixed or incomplete indirect draw on the full shader. Never
+    /// turn alternating materials into extra commands to switch pipelines.
+    pub(crate) fn color_only_run(&self, run: std::ops::Range<u32>) -> bool {
+        self.blend_color_only
+            .get(run.start as usize..run.end as usize)
+            .is_some_and(|faces| !faces.is_empty() && faces.iter().all(|&plain| plain))
+    }
+
     /// Remove build object decorations from a photo while retaining HUD
     /// attachments and the other lists used by photo tools.
     pub(crate) fn clear_object_highlights(&mut self) {
@@ -1058,9 +1087,12 @@ impl DrawLists {
         self.blend_under_water.clone_from(&src.blend_under_water);
         self.blend_glow.clone_from(&src.blend_glow);
         self.blend_double_sided.clone_from(&src.blend_double_sided);
+        self.blend_weather.clone_from(&src.blend_weather);
         self.blend_under_double_sided.clone_from(&src.blend_under_double_sided);
         self.blend_depth = src.blend_depth;
         self.blend_coverage.clone_from(&src.blend_coverage);
+        // Classification belongs to the submitted records of this packet.
+        self.blend_color_only.clear();
         self.blend_depth_mode = src.blend_depth_mode;
         self.blend_exact_held = src.blend_exact_held;
         self.blend_precision = src.blend_precision;
@@ -1138,6 +1170,7 @@ impl DrawLists {
         self.blend_under_water.clear();
         self.blend_depth = 0;
         self.blend_coverage.clear();
+        self.blend_color_only.clear();
         self.blend_depth_mode = RiggedBlendDepth::default();
         self.blend_exact_held = false;
         self.blend_precision = BlendPrecision::default();
@@ -1163,6 +1196,7 @@ impl DrawLists {
         self.glow.clear();
         self.blend_glow.clear();
         self.blend_double_sided.clear();
+        self.blend_weather.clear();
         self.blend_under_double_sided.clear();
         self.glow_alpha.clear();
         self.lens_lights.clear();
@@ -1259,7 +1293,7 @@ pub mod particle_flags {
     pub const PILLAR: u32 = 64;
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PointLight {
     pub position: Vec3,
     pub radius: f32,
@@ -1279,6 +1313,14 @@ pub struct PointLight {
     /// rays pass (rt_lights.wgsl `light_blocked`). 0 for lights of no prim,
     /// which stay where they are.
     pub source_id: u32,
+}
+
+impl PointLight {
+    /// Whether it takes light away instead of giving it: its colour is below
+    /// zero, a studio light's that darkens.
+    pub fn takes_light(&self) -> bool {
+        self.color.min_element() < 0.0
+    }
 }
 
 /// Frustum and texture of a projector (a prim light with a light texture),
@@ -1450,7 +1492,8 @@ pub struct SnapshotSpec {
     /// The interface drawn over the scene, scaled from the window by
     /// `height / window height` (RenderUIInSnapshot).
     pub interface: bool,
-    /// HUD attachments drawn (RenderHUDInSnapshot).
+    /// HUD attachments drawn (RenderHUDInSnapshot), laid out for the whole
+    /// `photo`.
     pub huds: bool,
     /// The whole photo's size, which a tile's GTAO resolution follows:
     /// tiles of different sizes, at full and half resolution side by
@@ -1467,6 +1510,10 @@ pub struct SnapshotSpec {
     /// A preview, drawn again and again and kept by nobody: what the blended
     /// faces' order has no memory for, it is drawn without, as the window is.
     pub preview: bool,
+    /// Another frame of the same picture follows ([`PictureSum`]): nothing of
+    /// this one is read back, nobody waits for it, and the render targets are
+    /// kept for the next one, as between the faces of a 360° capture.
+    pub more: bool,
 }
 
 /// The GPU time of a photo or capture frame (`RenderStats::gpu_snapshot`).
@@ -2006,9 +2053,12 @@ pub struct RenderSettings {
     /// the renderer's place, from guides the scene pass draws
     /// ([`Self::rr_guides`]).
     pub dlss_rr: bool,
-    /// With DLSS: its frame generation shows a frame made between each two
+    /// With DLSS: its frame generation shows frames made between each two
     /// drawn, paced by the screen ([`Self::frame_generation`]).
     pub dlss_fg: bool,
+    /// How many: 1 to 5 for each one drawn (2x to 6x), fewer where they
+    /// cannot be had (fg_count.rs).
+    pub dlss_fg_frames: u32,
     /// With DLSS: NVIDIA Reflex, at least On while frame generation runs
     /// ([`DlssReflex::with_fg`]).
     pub dlss_reflex: DlssReflex,
@@ -2065,6 +2115,9 @@ pub struct RenderSettings {
     /// The precision of the normals they read.
     pub normal_precision: NormalPrecision,
     pub ray_tracing: RayTracing,
+    /// Set by the renderer alone (rt_aside.rs): `ray_tracing` is what the user
+    /// asks, and nothing is traced while the video memory has no room for it.
+    pub ray_tracing_aside: bool,
     /// The traced shadows' softness and lamps.
     pub rt_tuning: RtTuning,
     /// The reflection probes' irradiance captures keep the cloud cover's
@@ -2132,7 +2185,8 @@ impl RenderSettings {
     /// DLSS frame generation runs (`dlss_fg`, unless `AURORA_DLSS_FG` says
     /// otherwise): DLSS draws the FSR frames and Streamline, started on the
     /// device, supports it. On Linux (sl-ngx, a prototype) the renderer
-    /// draws the frame aside and presents two, under Fifo (dlss_fg.rs); on
+    /// draws the frame aside and presents it after the generated ones, under
+    /// Fifo (dlss_fg.rs); on
     /// Windows Streamline, which loaded it at its start, makes the frames
     /// at the present (dlss.rs, `Dlss::fg_present`).
     pub fn frame_generation(&self) -> bool {
@@ -2160,6 +2214,7 @@ impl Default for RenderSettings {
             metalfx_reactive: false,
             dlss_rr: false,
             dlss_fg: false,
+            dlss_fg_frames: 1,
             dlss_reflex: DlssReflex::Off,
             dlss_model: DlssModel::Default,
             dlss_rr_model: DlssRrModel::Default,
@@ -2182,6 +2237,7 @@ impl Default for RenderSettings {
             ssr: false,
             normal_precision: NormalPrecision::default(),
             ray_tracing: RayTracing::default(),
+            ray_tracing_aside: false,
             rt_tuning: RtTuning::default(),
             probe_cloud_ambient: true,
             exposure_steady_dark: true,
@@ -2918,7 +2974,15 @@ pub struct FrameParams {
     /// How dark the sun's shadows are, 1 = as before, 0 = no shadow (the
     /// Preferences' value, or the photo's own).
     pub shadow_intensity: f32,
-    pub lights: Vec<PointLight>,
+    /// Shared: the passes of a frame copy its parameters, not the list.
+    pub lights: std::sync::Arc<Vec<PointLight>>,
+    /// Those of `lights` that stand for several lamps at one spot, their
+    /// colours added up ([`crate::light_list::used`]), by their place, and the
+    /// part of that colour that the strongest of the lamps gives.
+    pub lights_merged: std::sync::Arc<Vec<(u32, f32)>>,
+    /// The user allows more lights than the frame's uniform holds, so another
+    /// frame's `lights` may be more, however few these are (lamp_casters.rs).
+    pub lights_long: bool,
     /// The projectors of `lights` that cast shadows (drawn with `shadows`).
     pub spot_shadows: [Option<SpotShadow>; crate::projector_shadows::MAX_PROJECTOR_SHADOWS],
     pub clear_color: Vec4,
@@ -2945,6 +3009,17 @@ pub struct FrameParams {
     pub dof: Option<DepthOfField>,
     /// Motion blur (motion_blur.rs, Aurora's own); None: off, at no cost.
     pub motion_blur: Option<MotionBlur>,
+    /// The frame's part in a picture made of several (picture_sum.rs); None,
+    /// a frame like any other, at no cost.
+    pub sum: Option<PictureSum>,
+    /// The same for the poses of a strobe (strobe.rs); never with `sum`.
+    pub strobe: Option<StrobeFrame>,
+    /// The trails of the lights moved through the photo, laid over the picture
+    /// that `sum` shows (light_trail.rs).
+    pub trails: std::sync::Arc<[TrailSegment]>,
+    /// The same for a picture seen through a true lens (true_lens.rs), `dof` being
+    /// then what is left to each of its points; never with `sum` nor `strobe`.
+    pub lens: Option<LensPicture>,
     /// A cut-out photo (cutout.rs): no sky, terrain or water, no glow, and
     /// what is drawn keeps its coverage, in the snapshot's alpha or over a
     /// checkerboard on the live view.
@@ -3015,6 +3090,38 @@ pub struct FrameParams {
     /// The land past the draw distance (far_terrain.rs, Aurora's own); None:
     /// none, at no cost.
     pub far_terrain: Option<crate::far_terrain::FarFrame>,
+    /// A square of the land around to draw from above with this frame
+    /// (far_survey.rs), for the far terrain or the maps.
+    pub survey: Option<std::sync::Arc<crate::far_survey::Survey>>,
+    /// Whether squares are surveyed at all: the surveyor stays, its pictures
+    /// still on their way are delivered. Off, it is dropped.
+    pub surveying: bool,
+}
+
+impl FrameParams {
+    /// Put `lights` in another order ([`reorder`]).
+    pub(crate) fn reorder_lights(&mut self, order: &[usize]) {
+        reorder(&mut self.lights, &mut self.spot_shadows, &mut self.lights_merged, order);
+    }
+}
+
+/// Put `lights` in another order: the place each had, `order` holding all.
+/// What names a light by its place, a shadow map and one that stands for
+/// several, follows it.
+fn reorder(
+    lights: &mut std::sync::Arc<Vec<PointLight>>,
+    shadows: &mut [Option<SpotShadow>],
+    merged: &mut std::sync::Arc<Vec<(u32, f32)>>,
+    order: &[usize],
+) {
+    *lights = std::sync::Arc::new(order.iter().map(|&from| lights[from]).collect());
+    let place = |was: u32| order.iter().position(|&from| from == was as usize).map_or(was, |at| at as u32);
+    for shadow in shadows.iter_mut().flatten() {
+        shadow.light = place(shadow.light);
+    }
+    if !merged.is_empty() {
+        *merged = std::sync::Arc::new(merged.iter().map(|&(light, part)| (place(light), part)).collect());
+    }
 }
 
 /// The volumetric clouds' inputs that are not in the sky: where the camera
@@ -3079,6 +3186,239 @@ pub struct DepthOfField {
     /// The rim of what is out of focus: -1 a soft edge, 0 even, 1 a bright
     /// ring.
     pub rim: f32,
+}
+
+/// A frame that is part of a picture made of several (picture_sum.rs): the
+/// light of each one that the scene has not is added up. Aurora's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureSum {
+    /// Which picture: its frames all have the same number, and no other one
+    /// has it.
+    pub id: u64,
+    pub step: SumStep,
+    pub shown: SumShown,
+    /// How many frames were added to the base, with this one if it is one: a
+    /// frame that never came is told by the next (`RenderStats::picture_sum`).
+    pub nth: u32,
+}
+
+/// What a frame of a [`PictureSum`] is for.
+///
+/// The scene shown is a frame of its own, as good as any other. The light is
+/// taken from plain ones ([`SumStep::plain`]), which come out the same, noise
+/// and all, but for the lamps that differ: what differed for another reason
+/// would be added as many times as there are frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SumStep {
+    /// A frame drawn as any other, without the light to add: the scene the
+    /// sum is laid over.
+    Scene,
+    /// The same scene drawn plainly: what the next ones are compared with. The
+    /// sum is empty.
+    Base,
+    /// The base drawn again, the sum kept: other frames came since the last one
+    /// that was compared, and the scene may not be what it was.
+    Rebase,
+    /// As the base, with some of the light: what it has more is added.
+    Add,
+    /// A frame drawn as any other, and not kept.
+    Over,
+}
+
+impl SumStep {
+    /// Drawn without ray tracing, volumetric clouds or anything of the frames
+    /// before it, with the jitter and the noise of its base.
+    pub fn plain(self) -> bool {
+        matches!(self, SumStep::Base | SumStep::Rebase | SumStep::Add)
+    }
+}
+
+/// The picture that comes out of a frame of a [`PictureSum`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SumShown {
+    /// None: another frame of the photo follows.
+    Nothing,
+    /// The frame itself.
+    Frame,
+    /// The sum over the scene kept.
+    Sum,
+    /// The last picture shown, while a new one is made.
+    Kept,
+    /// The sum over the scene kept, for the last time: the photo's.
+    Final,
+}
+
+/// Bytes of video memory a pixel of a photo takes for its [`PictureSum`]:
+/// the scene, the one its frames are compared with, and the light.
+pub const SUM_BYTES: u64 = 24;
+
+/// A frame of a strobe (strobe.rs): one picture with several poses of the same
+/// avatars. Aurora's own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StrobeFrame {
+    /// Which picture: its frames all have the same number, and no other one
+    /// has it.
+    pub id: u64,
+    pub step: StrobeStep,
+    pub shown: StrobeShown,
+    pub style: StrobeStyle,
+    /// How many poses are in, with this one if it is one: a frame that never
+    /// came is told by the next (`RenderStats::strobe`).
+    pub nth: u32,
+    /// Drawn while the camera moves: a few rays in place of a photo's.
+    pub quick: bool,
+}
+
+/// How the poses of a strobe make one picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StrobeStyle {
+    /// As if several dancers stood there: the nearer covers the farther.
+    #[default]
+    Solid,
+    /// Each pose see-through over those before it.
+    Ghosts,
+}
+
+/// What a frame of a strobe shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StrobeStep {
+    /// The scene without the avatars recorded: what the poses are compared
+    /// with.
+    Empty,
+    /// The scene with one of their poses, laid over the others at `strength`
+    /// (Ghosts).
+    Pose { strength: f32 },
+    /// A frame drawn as any other, which joins nothing.
+    Over,
+}
+
+impl StrobeStep {
+    /// Compared with the picture's others: it has nothing of the frames before
+    /// it, and the jitter, the noise and the clocks of the first.
+    pub fn compared(self) -> bool {
+        self != StrobeStep::Over
+    }
+}
+
+/// The picture that comes out of a frame of a strobe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrobeShown {
+    /// None: another frame of the photo follows.
+    Nothing,
+    /// The frame itself.
+    Frame,
+    /// The last whole picture, while a new one is made.
+    Kept,
+    /// The poses joined, this one the last: the picture shown from now on.
+    Whole,
+    /// The poses joined, for the last time: the photo's.
+    Final,
+}
+
+/// Bytes of video memory a pixel of a photo takes for its strobe: what is solid in
+/// the frame, the scene without the avatars, and the poses joined, twice, with the
+/// scene under them for the Ghosts.
+pub fn strobe_bytes(style: StrobeStyle) -> u64 {
+    let layer = match style {
+        StrobeStyle::Solid => 16,
+        StrobeStyle::Ghosts => 24,
+    };
+    4 + 12 + 2 * layer
+}
+
+/// A frame of a picture seen through a true lens (true_lens.rs): the scene from
+/// many points of the lens's opening, averaged. Aurora's own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LensPicture {
+    /// Which picture: its frames all have the same number, and no other one
+    /// has it.
+    pub id: u64,
+    pub step: LensStep,
+    pub shown: LensShown,
+    /// How many of its points are in, with this one if it is one: a frame that
+    /// never came is told by the next (`RenderStats::lens`).
+    pub nth: u32,
+}
+
+/// What a frame of a [`LensPicture`] is for. (One a frame, copied with its parameters:
+/// a box would cost more than the bytes it saves.)
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LensStep {
+    /// The scene seen from this point of the lens.
+    Point(LensPoint),
+    /// A frame drawn as any other, which joins nothing.
+    Over,
+}
+
+/// The picture that comes out of a frame of a [`LensPicture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LensShown {
+    /// None: another frame of the photo follows.
+    Nothing,
+    /// The frame itself, the last whole picture let go.
+    Frame,
+    /// The last whole picture, or the frame when there is none.
+    Kept,
+    /// The points averaged, this one the last: the picture shown from now on.
+    Whole,
+    /// The points averaged, for the last time: the photo's.
+    Final,
+}
+
+/// A point of a lens's opening, whose radius is 1 here: x to the right, y up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LensPoint {
+    /// How many points the picture has.
+    pub count: u32,
+    pub at: [f32; 2],
+    /// Its share of the light: those of all the points add up to 1.
+    pub weight: f32,
+    /// The points beside it: it stands for the patch of the opening that is
+    /// nearer to it than to these.
+    pub around: [[f32; 2]; LENS_AROUND],
+    /// How large its patch is, against that of a point of a round opening.
+    pub area: f32,
+    /// The opening's sides (round under 3) and its rim, as `DepthOfField`'s.
+    pub blades: u32,
+    pub rim: f32,
+    /// `DepthOfField::highlights` of the whole lens.
+    pub highlights: f32,
+    /// The whole lens's circle: `DepthOfField::coc_scale` and `focus`.
+    pub circle: [f32; 2],
+    /// `DepthOfField::pixel` of the whole lens.
+    pub pixel: f32,
+    /// The lens's radius (m).
+    pub radius: f32,
+    /// The view of the lens's middle, which the shadow maps are fitted to: the
+    /// same for every point.
+    pub middle: Mat4,
+    /// The projection that goes with it: what is drawn over the picture (the sun's
+    /// shafts) is of that view.
+    pub middle_proj: Mat4,
+}
+
+impl LensPoint {
+    /// How far beside the middle's view the lens sees at most, `z` metres away: the views
+    /// of its points meet where it focuses.
+    pub fn beside(&self, z: f32) -> f32 {
+        self.radius * (z / self.circle[1].max(1e-3) - 1.0).abs()
+    }
+}
+
+/// How many neighbours a [`LensPoint`] is told of: more than a patch has sides.
+pub const LENS_AROUND: usize = 16;
+
+/// A piece of the trail a light leaves in a photo (light_trail.rs), in render
+/// space. Aurora's own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrailSegment {
+    pub a: Vec3,
+    pub b: Vec3,
+    /// From edge to edge (m).
+    pub width: f32,
+    /// Linear, its brightness included.
+    pub color: Vec3,
 }
 
 /// The motion blur of a frame, worked out by the viewer (motion_blur.rs).
@@ -3361,6 +3701,11 @@ pub struct RenderStats {
     /// pipelines being made or waiting for others to compile first. False
     /// again once they are there, or cannot be made.
     pub order_pending: bool,
+    /// The second camera's window asks for a picture and has none to show
+    /// yet: its renderer is being made on a worker, or what it needs waits
+    /// for video memory (`second_view::still_to_come`). False once its
+    /// renderer cannot be made at all.
+    pub second_view_preparing: bool,
     /// The video memory refused the targets of the exact order
     /// (`RiggedBlendDepth::Exact`): the blended faces are to come sorted, as
     /// for a device that cannot draw it, until there is room for them.
@@ -3391,7 +3736,13 @@ pub struct RenderStats {
     pub geometry_bytes: u64,
     pub geometry_used: u64,
     pub records: u32,
+    /// The GPU time of the newest frame measured, the same until a newer
+    /// one comes, as for the other `gpu_*` times: an average takes
+    /// `gpu_new`.
     pub gpu_ms: Option<f32>,
+    /// The frames measured since the last result, each counted once
+    /// (gpu_times.rs).
+    pub gpu_new: crate::gpu_times::GpuSums,
     /// The world pixels of the frame `gpu_ms` measures (a photo frame's are
     /// the photo's).
     pub gpu_pixels: u64,
@@ -3444,8 +3795,9 @@ pub struct RenderStats {
     pub blend_early_discard: bool,
     /// The frame lit each pixel of its solid faces once (shade_once.rs).
     pub shade_once: bool,
-    /// Triangles of the solid faces in view and not hidden (a frame or two
-    /// late), which that choice follows.
+    /// Triangles of the solid faces in view and not hidden, without those
+    /// drawn apart for the water or snow on them (a frame or two late), which
+    /// that choice follows.
     pub solid_triangles: u64,
     /// GPU time of the depth prepasses alone (ms), both part of
     /// [`GpuElement::ShadowsDepth`]: the single-sample prepass with the
@@ -3464,6 +3816,13 @@ pub struct RenderStats {
     /// is traced (ray tracing off, or the Shadows switch off). The traced
     /// reflections are not in it (drawn later, with the scene copy).
     pub gpu_traced: Option<f32>,
+    /// The [`PictureSum`] this frame was part of, and whether every frame of it
+    /// so far is in: one the video memory refused is not. None without one.
+    pub picture_sum: Option<(u64, bool)>,
+    /// The same for the [`StrobeFrame`].
+    pub strobe: Option<(u64, bool)>,
+    /// The same for the [`LensPicture`].
+    pub lens: Option<(u64, bool)>,
     /// This draw submitted the traced mask. Unlike `gpu_traced` this
     /// needs no timestamp and belongs to this frame.
     pub traced: bool,
@@ -3557,6 +3916,9 @@ pub struct RenderStats {
     /// The render targets could not be made: video memory is full, the
     /// frame shows the interface alone, and they are tried again.
     pub video_memory_full: bool,
+    /// Ray tracing is put aside: the video memory has room for the world but
+    /// not for its targets, and it is tried again (rt_aside.rs).
+    pub ray_tracing_aside: bool,
     /// wgpu refused to show the window again after DLSS frame generation,
     /// try after try (renderer.rs `configure_first`): nothing more can be
     /// drawn to it, the viewer closes.
@@ -3726,6 +4088,98 @@ impl GpuElement {
 
 #[cfg(test)]
 mod tests {
+    /// The renderer may put a lamp whose shadow fades in another's place
+    /// (lamp_casters.rs `make_room`): its shadow map and its part come along.
+    #[test]
+    fn a_light_in_another_place_keeps_its_shadow_map() {
+        use super::{PointLight, SpotShadow, Vec3, reorder};
+        let light = |id: u32| PointLight {
+            position: Vec3::ZERO,
+            radius: 1.0,
+            color: Vec3::ONE,
+            falloff: 0.5,
+            projector: None,
+            source_radius: 0.0,
+            source_id: id,
+        };
+        let mut lights = std::sync::Arc::new((0..5).map(light).collect::<Vec<_>>());
+        let mut shadows = [
+            Some(SpotShadow { light: 1, fade: 0.5 }),
+            None,
+            Some(SpotShadow { light: 4, fade: 1.0 }),
+        ];
+        let mut merged = std::sync::Arc::new(vec![(0, 0.25), (4, 0.5)]);
+        let named = |lights: &[PointLight], shadows: &[Option<SpotShadow>], merged: &[(u32, f32)]| {
+            let id = |at: u32| lights[at as usize].source_id;
+            let maps: Vec<_> = shadows.iter().map(|s| s.map(|s| (id(s.light), s.fade))).collect();
+            let parts: Vec<_> = merged.iter().map(|&(at, part)| (id(at), part)).collect();
+            (maps, parts)
+        };
+        let before = named(&lights, &shadows, &merged);
+        reorder(&mut lights, &mut shadows, &mut merged, &[0, 2, 4, 3, 1]);
+        assert_eq!(lights.iter().map(|l| l.source_id).collect::<Vec<_>>(), [0, 2, 4, 3, 1]);
+        assert_eq!(named(&lights, &shadows, &merged), before);
+        assert_eq!(shadows[2].map(|s| s.light), Some(2));
+    }
+
+    #[test]
+    fn only_plain_rigged_blends_with_reserved_maps_qualify() {
+        use super::{DrawRecord, flags::*};
+        let mut r = DrawRecord::default();
+        r.flags[0] = SKINNED | ALPHA_BLEND;
+        r.tex[0] = 18;
+        assert!(r.blend_color_only());
+        let ordinary = r;
+        for flag in [
+            PBR,
+            LEGACY_MAT,
+            EMISSIVE_MASK,
+            PORTAL_EFFECT,
+            ALPHA_MASK,
+            TERRAIN,
+            SKINNED,
+            ALPHA_BLEND,
+        ] {
+            r = ordinary;
+            r.flags[0] ^= flag;
+            assert!(!r.blend_color_only(), "flag {flag}");
+        }
+        for map in 1..=3 {
+            r = ordinary;
+            r.tex[map] = 23;
+            assert!(!r.blend_color_only(), "texture {map}");
+        }
+        r = ordinary;
+        r.flags[0] |= DOUBLE_SIDED | FULLBRIGHT | TEX_ANIM | PLANAR | ANCHORED | PORTAL_CLIP;
+        r.emissive[3] = 0.1;
+        assert!(r.blend_color_only());
+    }
+
+    #[test]
+    fn split_materials_are_local_to_a_complete_draw_and_a_single_packet() {
+        use super::{DrawLists, RiggedBlendDepth::*};
+        let mut packet = DrawLists::default();
+        for order in [Write, HalfCovered, Layered, Runs, Split, Layers, Exact] {
+            packet.blend_depth_mode = order;
+            packet.blend_exact_held = false;
+            assert_eq!(packet.split_materials(), matches!(order, Split | Layers));
+            packet.blend_exact_held = true;
+            assert!(!packet.split_materials());
+        }
+        packet.blend_color_only.extend([false, true, true, false, true]);
+        assert!(packet.color_only_run(1..3));
+        assert!(packet.color_only_run(4..5));
+        for range in [0..3, 1..4, 2..5, 4..6, 1..1] {
+            assert!(!packet.color_only_run(range));
+        }
+        let mut other = DrawLists::default();
+        other.blend_color_only.push(true);
+        packet.copy_from(&other);
+        assert!(packet.blend_color_only.is_empty());
+        other.clear();
+        assert!(other.blend_color_only.is_empty());
+    }
+
     #[test]
     fn a_projector_size_is_read_in_metres_edge_to_edge() {
         use super::radius_of_size;
@@ -4061,6 +4515,7 @@ mod tests {
         scene.blend_under_double_sided.push(true);
         scene.blend_glow.extend([false, true, false]);
         scene.blend_double_sided.extend([true, false, true]);
+        scene.blend_weather.extend([false, true, true]);
         scene.blend_depth = 1;
         scene.blend_coverage.push(RiggedCoverage::Half);
         scene.glow.push(cmd(4));
@@ -4135,6 +4590,7 @@ mod tests {
         assert_eq!(packet.blend_under_double_sided, [true]);
         assert_eq!(packet.blend_glow, [false, true, false]);
         assert_eq!(packet.blend_double_sided, [true, false, true]);
+        assert_eq!(packet.blend_weather, [false, true, true]);
         assert_eq!(packet.blend_depth, 1);
         assert_eq!(packet.blend_coverage, [RiggedCoverage::Half]);
         assert_eq!((packet.terrain.len(), packet.glow.len(), packet.select_root.len()), (1, 1, 1));

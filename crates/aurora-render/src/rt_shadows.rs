@@ -152,14 +152,15 @@ pub(crate) fn wanted_at_open() -> bool {
     Override::from_env().opens_with_ray_queries()
 }
 
-/// What a renderer of `device` traces when the settings ask `asked`: nothing
-/// on a device opened without ray queries, and nothing in an `external`
+/// What a renderer of `device` traces with the settings `s`: nothing
+/// on a device opened without ray queries, nothing while the video memory has
+/// no room for it (`ray_tracing_aside`), and nothing in an `external`
 /// renderer (the second camera's, on the window's device): the scene traced
 /// is the window's renderer's, and a second one would build it all again.
 /// It keeps the shadow maps and the screen-space effects.
-pub(crate) fn traced(device: &wgpu::Device, external: bool, asked: crate::RayTracing) -> crate::RayTracing {
-    if !external && device.features().contains(FEATURES) {
-        Override::from_env().applied(asked)
+pub(crate) fn traced(device: &wgpu::Device, external: bool, s: &crate::RenderSettings) -> crate::RayTracing {
+    if !external && !s.ray_tracing_aside && device.features().contains(FEATURES) {
+        Override::from_env().applied(s.ray_tracing)
     } else {
         crate::RayTracing::default()
     }
@@ -676,6 +677,13 @@ fn pose_budget(ceiling: u64) -> u64 {
     forced_budget()
         .unwrap_or_else(timed)
         .clamp(POSED_VERTICES, ceiling.max(POSED_VERTICES))
+}
+
+/// The budget of a frame. A `whole` one is a picture of its own, a pose of a
+/// strobe (strobe.rs), which no frame after it puts right: all its skeletons are
+/// posed, where one that waited would cast the shadow of the pose before.
+fn frame_budget(whole: bool, ceiling: u64) -> u64 {
+    if whole { ceiling.max(POSED_VERTICES) } else { pose_budget(ceiling) }
 }
 
 /// The budget after a measure: the frames posed `posed` vertices each and
@@ -2336,7 +2344,8 @@ impl PoseTracker {
 /// `GpuTable::take_touched`), weighs the placed ones again when the eye
 /// moved ([`EYE_STEP`]), and looks at every face in turn over [`SWEEP`]
 /// frames. Looking at each face on each frame took 3 ms on a busy region.
-/// `ceiling`: [`posed_ceiling`] of the device.
+/// `ceiling`: [`posed_ceiling`] of the device. `whole`: every skeleton is posed,
+/// whatever it takes ([`frame_budget`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gather(
     records: &mut RecordStore,
@@ -2347,6 +2356,7 @@ pub(crate) fn gather(
     far: f32,
     shifted: bool,
     ceiling: u64,
+    whole: bool,
     tracker: &mut PoseTracker,
     out: &mut Faces,
 ) {
@@ -2510,7 +2520,7 @@ pub(crate) fn gather(
             }
         }
     }
-    let budget = pose_budget(ceiling);
+    let budget = frame_budget(whole, ceiling);
     let ceiling = ceiling_at(frame, pose_every(), ceiling);
     choose_rebuilds(palettes, written, camera, tracker.own, ceiling, budget, &mut tracker.skeletons, out);
     out.fibers = fiber_places(&tracker.skeletons, palettes, camera);
@@ -4339,7 +4349,8 @@ struct ReflectU {
     /// The same without either's: the mirror rays' memory.
     still_clip_from_clip: [[f32; 4]; 4],
     /// x: 1 for the history read at its old place (`ab_off`), y: 1 for the
-    /// mirror rays without their memory (`ab_steady_off`).
+    /// mirror rays without their memory (`ab_steady_off`), z, w: the steps of
+    /// the G-buffer's fourth channel (`TraceLight::gbuf_steps`).
     ab: [f32; 4],
     prev_camera: [f32; 4],
     half: [f32; 4],
@@ -4427,6 +4438,9 @@ pub(crate) struct TraceLight<'a> {
     /// `RtTuning::larger_bounce`: those reflected faces take the larger of
     /// that light and the reflection probes', as the view's pixels do.
     pub larger_bounce: bool,
+    /// The steps of the G-buffer's fourth channel, for the metallic in it
+    /// (renderer.rs `gbuf_steps`; rt_reflect.wgsl `metal_of`).
+    pub gbuf_steps: [u32; 2],
     /// How much of a face's ambient the traced global illumination gives
     /// ([`traced_ambient`]).
     pub traced_ambient: f32,
@@ -5759,6 +5773,12 @@ impl Targets {
             return None;
         }
         let size = (width.max(1), height.max(1));
+        // (AURORA_GPU_OOM_RT)
+        let mask_usage = if crate::gpu_alloc::rt_targets_refused() {
+            wgpu::TextureUsages::empty()
+        } else {
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING
+        };
         let mask = |label: &'static str| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -5772,7 +5792,7 @@ impl Targets {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: RESULT_FORMAT,
-                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                    usage: mask_usage,
                     view_formats: &[],
                 })
                 .create_view(&wgpu::TextureViewDescriptor::default())
@@ -5845,7 +5865,7 @@ impl Targets {
                 2 * half.1,
                 wgpu::TextureFormat::Depth32Float,
                 1,
-                wgpu::TextureUsages::RENDER_ATTACHMENT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT,
             )
             .1,
             direct: crate::renderer::make_view(
@@ -5967,6 +5987,90 @@ impl Targets {
             lights,
         })
     }
+
+    /// The pixels they are for.
+    pub(crate) fn pixels(&self) -> u64 {
+        u64::from(self.size.0) * u64::from(self.size.1)
+    }
+
+    /// The memory they take, or would have if they were not refused. (Every
+    /// field is named: one added does not compile until it is named here, for
+    /// it to be counted.)
+    pub(crate) fn bytes(&self) -> u64 {
+        let Targets {
+            size: _,
+            serial: _,
+            result,
+            glass,
+            reflect,
+            layer,
+            gi,
+            lights,
+        } = self;
+        let LayerTargets {
+            size: _,
+            surface,
+            depth,
+            direct,
+            lamps,
+        } = layer;
+        let mut views = vec![result, glass, surface, depth, direct, lamps];
+        if let Some(ReflectTargets {
+            sharp,
+            base,
+            gloss,
+            half: _,
+            color,
+            guide,
+            cover,
+            ping,
+            fed,
+            beside,
+        }) = reflect
+        {
+            views.extend([base, gloss, fed]);
+            views.extend([sharp, color, guide, cover, ping, beside].into_iter().flatten());
+        }
+        if let Some(GiTargets {
+            half: _,
+            step: _,
+            color,
+            guide,
+            ping,
+            fed,
+            pick_hit,
+            pick_light,
+            sky,
+            open,
+            sky_kept,
+            shading_sky,
+            points,
+            result,
+        }) = gi
+        {
+            views.extend([fed, open, shading_sky, points, result]);
+            views.extend([color, guide, ping, pick_hit, pick_light, sky, sky_kept].into_iter().flatten());
+        }
+        if let Some(LightTargets {
+            share,
+            guide,
+            ping,
+            mid,
+            sun,
+            tint,
+            tint_ping,
+            tinted: _,
+            sun_glass,
+            glass,
+            note,
+        }) = lights
+        {
+            views.extend([mid, sun, sun_glass]);
+            views.extend([share, guide, ping, tint, tint_ping, glass].into_iter().flatten());
+            views.extend(note);
+        }
+        views.into_iter().map(|view| crate::rt_aside::texture_bytes(view.texture())).sum()
+    }
 }
 
 /// The rounds of a photo's traced passes ([`Round::Still`]). A photo is one
@@ -6022,6 +6126,12 @@ impl Round {
             (true, true) => 2.0 + if near { 0.25 } else { 0.0 },
         }
     }
+}
+
+/// How many times over a frame's traced passes a photo's would be run, besides that
+/// frame: it ran `ran` of the photo's `all` rounds.
+pub(crate) fn rounds_left(ran: u32, all: u32) -> u32 {
+    (all / ran.max(1)).saturating_sub(1)
 }
 
 /// The GPU time a photo of a frame's pixels is planned by (ms): the
@@ -8981,6 +9091,22 @@ impl RtShadows {
         }
     }
 
+    /// A frame compared with others (strobe.rs) throws its rays as the `first` of
+    /// them did: where nothing changed, their noise is the same.
+    pub(crate) fn same_rays(&mut self, first: bool, kept: &mut [u32; 2]) {
+        let lights = self.lights.as_mut().map(|l| &mut l.frame);
+        let gi = self.gi.as_mut().map(|g| &mut g.frame);
+        for (now, kept) in [lights, gi].into_iter().zip(kept) {
+            if let Some(now) = now {
+                if first {
+                    *kept = *now;
+                } else {
+                    *now = *kept;
+                }
+            }
+        }
+    }
+
     /// The rounds of a photo's traced passes into `t`: one when none of
     /// them averages over frames (the sun's hard shadow alone).
     pub(crate) fn still_rounds(&self, t: &Targets) -> u32 {
@@ -9586,8 +9712,8 @@ impl RtShadows {
             ab: [
                 if ab_off().0 { 1.0 } else { 0.0 },
                 if ab_steady_off() { 1.0 } else { 0.0 },
-                0.0,
-                0.0,
+                light.gbuf_steps[0] as f32,
+                light.gbuf_steps[1] as f32,
             ],
             prev_camera: r.prev_camera.extend(if reflect_own() { 0.0 } else { 1.0 }).to_array(),
             half: [
@@ -10307,6 +10433,14 @@ mod tests {
         assert_eq!(still_gpu_ms(4.0, 1.5, 0), 4.0);
         // the view's frame: 4 ms, 1.5 ms of them traced
         assert_eq!(still_gpu_ms(4.0, 1.5, STILL_ROUNDS - 1), 4.0 + 31.0 * 1.5);
+        // the view's frame ran one, a quick frame of a strobe a few in as many
+        // times the time, a photo all of them
+        assert_eq!(rounds_left(1, STILL_ROUNDS), STILL_ROUNDS - 1);
+        assert_eq!(still_gpu_ms(8.5, 6.0, rounds_left(4, STILL_ROUNDS)), 2.5 + 32.0 * 1.5);
+        assert_eq!(
+            (rounds_left(STILL_ROUNDS, STILL_ROUNDS), rounds_left(1, 1), rounds_left(4, 1)),
+            (0, 0, 0)
+        );
     }
 
     /// The indirect light's history lasts as long at every frame rate,
@@ -11809,7 +11943,7 @@ fn rule(v: vec4<f32>) -> f32 {{
             "texture_entry(26, unfiltered),",
             "view(6, &rt.sharp[write]),",
             "view(26, &rt.sharp[read]),",
-            "ab: [if ab_off().0 { 1.0 } else { 0.0 }, if ab_steady_off() { 1.0 } else { 0.0 }, 0.0, 0.0],",
+            "if ab_steady_off() { 1.0 } else { 0.0 },",
         ] {
             assert!(rust.contains(line), "{line}");
         }
@@ -12296,6 +12430,14 @@ fn rule(v: vec4<f32>) -> f32 {{
             let (rebuilt, motion) = motions(&mut t, &palettes)[0];
             assert!(rebuilt && (motion.pace - expected).abs() < 1e-6, "{rf}: {}", motion.pace);
         }
+    }
+
+    /// Four dancers, more than a frame of the view may pose: in a frame of a
+    /// strobe the last of them would cast the shadow of another pose.
+    #[test]
+    fn a_strobes_bodies_are_all_posed_for_the_rays() {
+        assert_eq!(frame_budget(true, NEAREST_VERTICES), NEAREST_VERTICES);
+        assert_eq!(frame_budget(true, 0), POSED_VERTICES, "the least of any frame");
     }
 
     #[test]
@@ -14396,7 +14538,7 @@ fn rule(v: vec4<f32>) -> f32 {{
         let all = traced_lights(&[light(None), light(None)], &mut HashMap::new(), few);
         assert_eq!(all.len(), 2);
         let mut casters = crate::lamp_casters::LampCasters::default();
-        casters.still(2, traced_count(few));
+        casters.still(&[light(None), light(None)], traced_count(few));
         assert!(shadow_casters(&all, &casters) == all[..1]);
         let crowd: Vec<_> = (0..MAX_TRACED_LIGHTS + 6).map(|_| light(None)).collect();
         assert_eq!(traced_lights(&crowd, &mut HashMap::new(), few).len(), MAX_TRACED_LIGHTS);

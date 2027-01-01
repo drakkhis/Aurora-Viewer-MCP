@@ -20,7 +20,7 @@
 > **Upstream attribution & base viewer documentation:**
 > **Aurora MCP Viewer** is an independent **GPL-3.0-or-later** fork of [Aurora Viewer](https://github.com/Aurora-Viewer/Aurora-Viewer), modified starting in 2026 to add a native Rust MCP server (`crates/aurora-mcp`), cooperative Agent Control UI, In-Viewer Agent Chat, and `--headless` / `--offscreen-gpu` automation modes (per GPLv3 §5(a)).
 >
-> For complete documentation of the base viewer—Vulkan/Metal rendering, photo mode, LiveMesh, Bento Poser, RLVa, OpenSim/Hypergrid, and platform guides—see **[docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)**.
+> For complete documentation of the base viewer—Vulkan/Metal rendering, photo mode, LiveMesh, Bento Poser, RLVa, OpenSim/Hypergrid, and platform guides—see **[docs/UPSTREAM_README.md](docs/UPSTREAM_README.md)**, **[docs/FEATURES.md](docs/FEATURES.md)**, and **[docs/BUILDING.md](docs/BUILDING.md)**.
 
 ---
 
@@ -176,7 +176,7 @@ Key MCP, headless, and automation CLI flags supported by `aurora-viewer`:
 | `--login <first> <last>` | Logs in automatically using the remembered password for that account (passwords are never accepted on the CLI). |
 | `--autologin` | Logs in immediately using the active remembered account. |
 
-For the complete list of base viewer command-line flags (`--title`, `--fps-limit`, `--vr`, `--language`, `--safe`, `--uninstall`, SLurl handling, etc.), see **[docs/UPSTREAM_README.md#command-line](docs/UPSTREAM_README.md#command-line)**.
+For the complete list of base viewer command-line flags (`--title`, `--fps-limit`, `--vr`, `--language`, `--safe`, `--uninstall`, SLurl handling, etc.), see **[docs/COMMAND_LINE.md](docs/COMMAND_LINE.md)**.
 
 ---
 
@@ -193,5 +193,5 @@ For the complete list of base viewer command-line flags (`--title`, `--fps-limit
 Aurora MCP Viewer is free software licensed under the **[GNU General Public License v3 (or later)](LICENSE)**, continuing the license of upstream [Aurora Viewer](https://github.com/Aurora-Viewer/Aurora-Viewer).
 
 - Upstream Aurora Viewer copyright notices, Second Life viewer / Firestorm Rust port attributions, and bundled asset credits are preserved in **[NOTICE.md](NOTICE.md)** and **[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md)**.
-- Upstream trademark terms for the Aurora Viewer name and wolf logo are documented in **[TRADEMARKS.md](TRADEMARKS.md)**; official upstream releases are distributed only from [aurora-viewer.org](https://aurora-viewer.org) and [Aurora-Viewer/Aurora-Viewer](https://github.com/Aurora-Viewer/Aurora-Viewer/releases).
+- Upstream trademark terms for the Aurora Viewer name and wolf logo are documented in **[TRADEMARKS.md](TRADEMARKS.md)**; official upstream releases are distributed only from [auroraviewer.com](https://auroraviewer.com) and [Aurora-Viewer/Aurora-Viewer](https://github.com/Aurora-Viewer/Aurora-Viewer/releases).
 - Not affiliated with Linden Lab or the Firestorm project. Second Life® is a trademark of Linden Research, Inc.

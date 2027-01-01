@@ -352,6 +352,7 @@ pub const OPTION_WORDS: &[&str] = &[
     "dlss-rr",
     "dlss-rr-model",
     "dlss-fg",
+    "dlss-fg-frames",
     "reflex",
     "fsr-sharpness",
     "fsr-fg",
